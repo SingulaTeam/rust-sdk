@@ -10,21 +10,17 @@
 //!    ([`SessionRequest::on_right`]). The node's answer is checked against
 //!    its signer key on chain and decrypted.
 //! 3. [`ping`](ControlPlaneClient::ping) — while the session runs, its
-//!    seconds so far, answered with attestations a client checks against the
-//!    chain ([`Ack::committed`]).
+//!    seconds so far, answered with the session's Control Plane's
+//!    acknowledgement, checked against its signer on chain.
 //! 4. [`session_status`](ControlPlaneClient::session_status) — why a session
 //!    closed, from any Control Plane.
-//!
-//! A wallet's session is admitted by its sign-in instead, and kept by
-//! [`report`](ControlPlaneClient::report) and
-//! [`renew`](ControlPlaneClient::renew).
 //!
 //! Every call is its own short conversation: it opens the stream, says one
 //! thing, waits for the answer and closes. Nothing is held open between
 //! calls, so nothing breaks when the network underneath changes — when a
 //! tunnel comes up and the next call travels through it. A session outlives
-//! the call that opened it, known to the Control Plane by its checkpoint key
-//! rather than by a connection.
+//! the call that opened it, known to the Control Plane by its right and its
+//! own key rather than by a connection.
 //!
 //! Anything a decision rests on — which Control Planes exist and with which
 //! keys, who runs a node, which tree a right is proved against — is read
@@ -68,7 +64,6 @@ pub use auth::{SIGN_IN_LIFETIME, WalletAuth, WalletAuthError};
 pub use connect::{Access, ConnectOptions, Singula};
 pub use connection::{Connection, EndReason, Event, Timing, TrafficMeter};
 pub use governance::{GovernanceAction, Participant, Vote};
-pub use journal::Ack;
 pub use nodes::{CountryNodes, NodeCandidate};
 pub use relay::{Activated, MAX_SLOTS, Minted, RELAY_DEADLINE};
 pub use session::{Egress, Session, SessionRequest, Traffic};
@@ -370,15 +365,20 @@ pub enum ClientError {
     /// day, because the Orbit ends during it.
     #[error("this identity is not in the anonymity set for the day")]
     NotRegistered,
+    /// None of the wallet's Orbits has a slot that takes wallet rights
+    /// today: every slot has a commitment and is anonymous, or no Orbit
+    /// lasts the day.
+    #[error("no slot of this wallet's Orbits takes wallet rights today")]
+    NoWalletSlot,
     /// Every slot of the subscription carries one of this client's
     /// sessions: a slot holds one session at a time, so a route of several
     /// hops needs as many slots.
     #[error("every slot of the subscription carries a session already")]
     NoFreeSlot,
-    /// A ping's answer did not show a strict majority of the Control
-    /// Planes recorded it.
-    #[error("the ping was not recorded by a majority: {0}")]
-    NotCommitted(#[from] crate::journal::AckError),
+    /// The Control Plane opens no new sessions on rights for now. Ask
+    /// another; [`Singula::connect`] does so by itself.
+    #[error("the Control Plane admits no new sessions for now")]
+    NotAdmitting,
     /// The Control Plane admitted a session on `node`, and the client refused
     /// the node's answer: it did not check out against the chain. Try another
     /// node; this one, or the path to it, does not answer as it must.

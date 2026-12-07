@@ -15,7 +15,8 @@ use k256::ecdsa::SigningKey;
 use serde_json::{Map, Value, json};
 
 use crate::eth;
-use crate::id::Address;
+use crate::id::{Address, Epoch};
+use crate::journal::JournalParams;
 
 sol! {
     /// `SubscriptionNFT`'s gasless mint intent.
@@ -68,6 +69,17 @@ sol! {
         uint256 deadline;
     }
 
+    /// A wallet right's delegation: the Orbit's owner hands one slot to a
+    /// device key, up to a window. See
+    /// [`journal::wallet_key_digest`](crate::journal::wallet_key_digest).
+    struct WalletKey {
+        uint64 tokenId;
+        uint32 slot;
+        bytes32 keyX;
+        bytes32 keyY;
+        uint64 notAfter;
+    }
+
     /// EIP-2612.
     struct Permit {
         address owner;
@@ -117,6 +129,7 @@ pub(crate) enum Message {
     AddSlots(AddSlots),
     Act(Act),
     Permit(Permit),
+    WalletKey(WalletKey),
 }
 
 impl TypedData {
@@ -134,6 +147,7 @@ impl TypedData {
             Message::AddSlots(m) => m.eip712_signing_hash(&self.domain),
             Message::Act(m) => m.eip712_signing_hash(&self.domain),
             Message::Permit(m) => m.eip712_signing_hash(&self.domain),
+            Message::WalletKey(m) => m.eip712_signing_hash(&self.domain),
         }
         .0
     }
@@ -203,6 +217,16 @@ impl TypedData {
                     uint(m.deadline),
                 ],
             ),
+            Message::WalletKey(m) => (
+                encode_type(m),
+                vec![
+                    Value::from(m.tokenId.to_string()),
+                    json!(m.slot),
+                    Value::from(m.keyX.to_string()),
+                    Value::from(m.keyY.to_string()),
+                    Value::from(m.notAfter.to_string()),
+                ],
+            ),
         }
     }
 
@@ -250,6 +274,44 @@ impl TypedData {
             },
             "message": message,
         })
+    }
+}
+
+impl TypedData {
+    /// The delegation of slot `slot` of Orbit `token` to the device key
+    /// `key`, up to window `not_after`, as the Orbit's owner signs it for a
+    /// [`WalletRight`](crate::journal::WalletRight).
+    ///
+    /// # Security
+    ///
+    /// Whoever holds the key it names can open sessions on the slot until
+    /// `not_after`, and every one of them is published with the Orbit's
+    /// name. Ask for it only for a key this device generated and keeps.
+    #[must_use]
+    pub fn wallet_key(
+        params: JournalParams,
+        token: u64,
+        slot: u32,
+        key: &([u8; 32], [u8; 32]),
+        not_after: Epoch,
+    ) -> Self {
+        let domain = Eip712Domain::new(
+            Some("Singula".into()),
+            Some("1".into()),
+            Some(U256::from(params.chain_id)),
+            Some(AlloyAddress::from(params.protocol.0)),
+            None,
+        );
+        Self::new(
+            domain,
+            Message::WalletKey(WalletKey {
+                tokenId: token,
+                slot,
+                keyX: key.0.into(),
+                keyY: key.1.into(),
+                notAfter: not_after.0,
+            }),
+        )
     }
 }
 
@@ -641,5 +703,36 @@ mod tests {
             sign_message_checked(&liar, PersonalMessage::Text("hello")).await,
             Err(WalletError::WrongSignature)
         ));
+    }
+
+    #[test]
+    fn a_wallet_key_hashes_as_the_settlement_does() {
+        // The settlement fixture's delegation: Orbit 9, slot 1, up to window
+        // 20, under SingulaProtocol 0x…C0DE on chain 421614.
+        let protocol: Address = "0x000000000000000000000000000000000000C0DE"
+            .parse()
+            .expect("an address");
+        let params = JournalParams::new(421_614, Address([0; 20]), protocol);
+        let key = (
+            hex32("df29d3bac029bfe26f8f6988105f4e70df4c8b8cc6d81da7b7ba54feac2d16ac"),
+            hex32("f70d889888f4c7383a2987d9f2c8c17aa5d9e0e80cdd8abb0bd91447db6e40bf"),
+        );
+        let data = TypedData::wallet_key(params, 9, 1, &key, Epoch(20));
+        assert_eq!(
+            hex::encode(data.signing_hash()),
+            "111a7c4fa52da35b2f72d04a390ee64398cfc93087907dc0cbc729fb2596defe"
+        );
+        assert_eq!(
+            data.signing_hash(),
+            crate::journal::wallet_key_digest(params, 9, 1, &key, Epoch(20))
+        );
+        let json = data.to_json();
+        assert_eq!(json["primaryType"], "WalletKey");
+        assert_eq!(json["message"]["notAfter"], "20");
+        assert_eq!(json["domain"]["name"], "Singula");
+    }
+
+    fn hex32(s: &str) -> [u8; 32] {
+        hex::decode(s).expect("hex").try_into().expect("32 bytes")
     }
 }

@@ -18,7 +18,7 @@ pub struct Health {
     /// `false` when it reports itself degraded.
     pub healthy: bool,
     /// Its clock. A large difference from this machine's will make its
-    /// time-bound checks — sign-ins, renewals — fail.
+    /// time-bound checks — sign-ins, challenges — fail.
     pub time: UnixTime,
 }
 

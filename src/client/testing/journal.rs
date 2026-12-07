@@ -1,5 +1,5 @@
 //! The shared journal as the test Control Plane keeps it: challenges, rights,
-//! pings and the attestations of a federation of three.
+//! pings, and the acknowledgements it signs for its own sessions.
 
 use std::collections::HashMap;
 
@@ -8,27 +8,27 @@ use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 
 use super::{CHAIN_ID, CP};
+use crate::chain::Network;
+use crate::chain::testing::JOURNAL_SETTLEMENT;
 use crate::eth;
-use crate::id::{Address, Epoch, SessionId, StarId, UnixTime};
+use crate::id::{Address, Epoch, SessionId, StarId};
 use crate::journal::{
-    Attestation, JournalParams, Nullifier, Ping, RegistryVersion, RegistryVersionId, Versions,
-    open_digest,
+    Ack, JournalParams, Ping, RightId, open_digest, wallet_id, wallet_key_digest,
 };
 
 /// A right key, `x` and `y`.
 type RightPublicKey = ([u8; 32], [u8; 32]);
 
-/// How the federation answers pings.
+/// How the Control Plane answers pings for its own sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::client) enum Acks {
-    /// Two of its three Control Planes attest: a majority.
-    Quorum,
-    /// Only this one does, and it says so.
-    Short,
-    /// It claims a majority, with the second attestation signed by a key
-    /// that is not that Control Plane's.
+    /// With an acknowledgement its signer made.
+    Signed,
+    /// With none, and says why.
+    Refused,
+    /// With one signed by a key that is not its signer.
     Forged,
-    /// It answers for another ping than the one sent.
+    /// With one for another ping than the one sent.
     OtherPing,
 }
 
@@ -36,62 +36,80 @@ pub(in crate::client) enum Acks {
 #[derive(Clone)]
 pub(in crate::client) struct MockJournal {
     pub(in crate::client) params: JournalParams,
-    /// Its Control Planes: this one first.
-    cps: Vec<(StarId, SigningKey)>,
-    pub(in crate::client) version: RegistryVersion,
-    /// The right keys it knows, by nullifier.
+    /// The Control Plane this one is.
+    pub(in crate::client) me: StarId,
+    /// The federation's signers.
+    signers: HashMap<StarId, SigningKey>,
+    /// Orbit owners, whose signatures delegate wallet rights.
+    pub(in crate::client) owners: HashMap<u64, Address>,
+    /// The right keys it knows, by right id.
     pub(in crate::client) rights: HashMap<[u8; 32], RightPublicKey>,
-    /// Every ping taken, in order.
+    /// Every ping it acknowledged or tried to, in order.
     pub(in crate::client) pings: Vec<Ping>,
+    /// Pings for another Control Plane's sessions it passed on.
+    pub(in crate::client) passed: Vec<Ping>,
     /// Sessions and what a status request answers for them: state 1 open,
     /// 2 closed, with the reason.
     pub(in crate::client) statuses: HashMap<String, (i32, String)>,
     pub(in crate::client) acks: Acks,
+    /// Whether it admits new sessions.
+    pub(in crate::client) admitting: bool,
     /// The Control Plane its challenges name; this one unless a test lies.
-    pub(in crate::client) challenge_names: StarId,
+    pub(in crate::client) challenge_names: Option<StarId>,
     /// Sessions opened on a right.
     pub(in crate::client) opened_on_right: usize,
 }
 
 impl MockJournal {
     pub(in crate::client) fn new() -> Self {
-        let cps: Vec<(StarId, SigningKey)> = [CP.0, 9, 10]
-            .into_iter()
-            .map(|id| (StarId(id), eth::random_key()))
-            .collect();
-        let members = cps
-            .iter()
-            .map(|(id, key)| (*id, eth::address_of(key.verifying_key())))
-            .collect();
-        let id = RegistryVersionId::new(CHAIN_ID, Address([0x5a; 20]), 1, &[1; 32]);
         Self {
-            params: JournalParams::new(CHAIN_ID),
-            cps,
-            version: RegistryVersion::new(id, 1, UnixTime(0), members),
+            params: JournalParams::new(
+                CHAIN_ID,
+                JOURNAL_SETTLEMENT,
+                Network::ARBITRUM_SEPOLIA.directory,
+            ),
+            me: CP,
+            signers: [CP.0, 9, 10]
+                .into_iter()
+                .map(|id| (StarId(id), eth::random_key()))
+                .collect(),
+            owners: HashMap::new(),
             rights: HashMap::new(),
             pings: Vec::new(),
+            passed: Vec::new(),
             statuses: HashMap::new(),
-            acks: Acks::Quorum,
-            challenge_names: CP,
+            acks: Acks::Signed,
+            admitting: true,
+            challenge_names: None,
             opened_on_right: 0,
         }
     }
 
-    /// Its Control Planes and their signers, as `StarRegistry` would list
-    /// them.
+    /// The same federation, as Control Plane `star` keeps it.
+    pub(in crate::client) fn as_member(&self, star: StarId) -> Self {
+        let mut other = Self {
+            me: star,
+            ..Self::new()
+        };
+        other.signers.clone_from(&self.signers);
+        other.owners.clone_from(&self.owners);
+        other
+    }
+
+    /// Its Control Planes and their signers, as `StarRegistry` lists them.
     pub(in crate::client) fn members(&self) -> Vec<(StarId, Address)> {
-        self.version.control_planes.clone()
+        let mut members: Vec<_> = self
+            .signers
+            .iter()
+            .map(|(id, key)| (*id, eth::address_of(key.verifying_key())))
+            .collect();
+        members.sort_by_key(|(id, _)| id.0);
+        members
     }
 
-    /// Takes `version` — the federation's set as the chain recorded it —
-    /// as the one its attestations name.
-    pub(in crate::client) fn recorded_as(&mut self, version: RegistryVersion) {
-        self.version = version;
-    }
-
-    /// The registry's history, as the client reads it from the chain.
-    pub(in crate::client) fn versions(&self) -> Versions {
-        Versions::new(vec![self.version.clone()]).unwrap_or_else(|_| unreachable!())
+    /// The Control Plane its challenges name.
+    pub(in crate::client) fn challenge_names(&self) -> StarId {
+        self.challenge_names.unwrap_or(self.me)
     }
 
     /// Checks a session open on a right: its challenge, and its key's
@@ -106,84 +124,110 @@ impl MockJournal {
         if access.challenge != issued {
             return Err("not this stream's challenge");
         }
-        let (nullifier, key) = decode_right(&access.right).ok_or("not a right")?;
-        let digest = open_digest(self.params, &issued, CP, session_key);
+        let (id, key) = self.decode_right(&access.right)?;
+        let digest = open_digest(self.params, &issued, self.me, session_key);
         if !signed(&key, &digest, &access.signature) {
             return Err("the open signature is not by the right's key");
         }
-        self.rights.insert(nullifier, key);
+        self.rights.insert(id, key);
         self.opened_on_right += 1;
         Ok(())
     }
 
-    /// Takes a ping and answers as the federation would.
+    /// Takes a ping and answers as a Control Plane does: acknowledged when
+    /// the session is its own, passed on otherwise.
     pub(in crate::client) fn ping(
         &mut self,
         r: &super::wire::LedgerPing,
-        now: UnixTime,
     ) -> super::wire::LedgerAck {
-        let mut ack = super::wire::LedgerAck {
+        let mut answer = super::wire::LedgerAck {
             request_id: r.request_id.clone(),
             ..Default::default()
         };
         if !r.right.is_empty() {
-            let Some((nullifier, key)) = decode_right(&r.right) else {
-                ack.error = "right: not a right".into();
-                return ack;
-            };
-            self.rights.insert(nullifier, key);
+            match self.decode_right(&r.right) {
+                Ok((id, key)) => {
+                    self.rights.insert(id, key);
+                }
+                Err(why) => {
+                    answer.error = format!("right: {why}");
+                    return answer;
+                }
+            }
         }
         let Some((ping, rs)) = decode_ping(&r.ping) else {
-            ack.error = "ping: not a client ping".into();
-            return ack;
+            answer.error = "ping: not a client ping".into();
+            return answer;
         };
         let hash = ping.hash(self.params);
-        let Some(key) = self.rights.get(&ping.nullifier.0) else {
-            ack.error = "no right for this ping".into();
-            return ack;
+        let Some(key) = self.rights.get(&ping.id.0) else {
+            answer.error = "no right for this ping".into();
+            return answer;
         };
         if !signed(key, &hash, &rs) {
-            ack.error = "the ping's signature does not verify".into();
-            return ack;
+            answer.error = "the ping's signature does not verify".into();
+            return answer;
         }
-        self.pings.push(ping);
-
-        let attesting = match self.acks {
-            Acks::Short => 1,
-            _ => 2,
+        answer.ping_hash = hash.to_vec();
+        if ping.cp != self.me {
+            self.passed.push(ping);
+            return answer;
+        }
+        self.pings.push(ping.clone());
+        if self.acks == Acks::Refused {
+            answer.error = "not acknowledged".into();
+            return answer;
+        }
+        if self.acks == Acks::OtherPing {
+            answer.ping_hash = vec![0; 32];
+        }
+        let mut ack = Ack {
+            window: ping.window,
+            id: ping.id,
+            session: ping.session,
+            node: ping.node,
+            cp: self.me,
+            total: ping.total,
+            signature: [0; 65],
         };
-        let mut attestations: Vec<Attestation> = self.cps[..attesting]
-            .iter()
-            .map(|(id, key)| self.attest(*id, key, &hash, now))
-            .collect();
-        if self.acks == Acks::Forged {
-            attestations[1] = self.attest(self.cps[1].0, &self.cps[0].1, &hash, now);
-        }
-        ack.ping_hash = if self.acks == Acks::OtherPing {
-            vec![0; 32]
-        } else {
-            hash.to_vec()
+        let key = match self.acks {
+            Acks::Forged => eth::random_key(),
+            _ => self.signers[&self.me].clone(),
         };
-        ack.quorum = self.acks != Acks::Short;
-        if ack.quorum {
-            ack.registry_version = self.version.id.0.to_vec();
-        }
-        ack.attestations = attestations
-            .iter()
-            .map(|a| super::wire::LedgerAttestation {
-                cp: a.cp.0,
-                received_at: a.received_at.0,
-                sig: a.signature.to_vec(),
-                registry_version: a.version.0.to_vec(),
-            })
-            .collect();
-        ack
+        ack.signature = eth::sign(&key, &ack.digest(self.params));
+        answer.ack = ack.encode();
+        answer
     }
 
-    fn attest(&self, cp: StarId, key: &SigningKey, hash: &[u8; 32], now: UnixTime) -> Attestation {
-        let mut a = Attestation::new(cp, now, self.version.id, [0; 65]);
-        a.signature = eth::sign(key, &a.digest(self.params, hash));
-        a
+    /// A right's id and key, from its segment record: an anonymous right,
+    /// whose proof this mock takes on trust, or a wallet right, whose
+    /// delegation it checks against the Orbit's owner.
+    fn decode_right(&self, b: &[u8]) -> Result<([u8; 32], RightPublicKey), &'static str> {
+        let word = |at: usize| <[u8; 32]>::try_from(&b[at..at + 32]).unwrap_or_default();
+        let u64_at = |at: usize| u64::from_be_bytes(b[at..at + 8].try_into().unwrap_or_default());
+        match (b.first(), b.len()) {
+            // kind, window, position, nullifier, x, y, eight points.
+            (Some(1), 369) => Ok((word(17), (word(49), word(81)))),
+            // kind, window, token, slot, x, y, notAfter, signature.
+            (Some(4), 158) => {
+                let window = Epoch(u64_at(1));
+                let token = u64_at(9);
+                let slot = u32::from_be_bytes(b[17..21].try_into().unwrap_or_default());
+                let key = (word(21), word(53));
+                let not_after = Epoch(u64_at(85));
+                let signature: [u8; 65] = b[93..158].try_into().unwrap_or([0; 65]);
+                if window > not_after {
+                    return Err("the delegation has ended");
+                }
+                let digest = wallet_key_digest(self.params, token, slot, &key, not_after);
+                let owner = self.owners.get(&token).ok_or("no such Orbit")?;
+                if eth::recover(&digest, &signature) != Ok(*owner) {
+                    return Err("not delegated by the Orbit's owner");
+                }
+                Ok((wallet_id(self.params, token, slot, window).0, key))
+            }
+            _ => Err("not a right"),
+        }
     }
 }
 
@@ -201,40 +245,20 @@ fn signed(key: &RightPublicKey, digest: &[u8; 32], signature: &[u8]) -> bool {
     key.verify_prehash(digest, &signature).is_ok()
 }
 
-/// A right's nullifier and key, from its canonical encoding.
-fn decode_right(b: &[u8]) -> Option<([u8; 32], RightPublicKey)> {
-    // kind, window, state index, nullifier, x, y, eight points.
-    if b.len() != 1 + 8 + 4 + 32 * 3 + 32 * 8 || b[0] != 1 {
-        return None;
-    }
-    let word = |at: usize| <[u8; 32]>::try_from(&b[at..at + 32]).ok();
-    Some((word(13)?, (word(45)?, word(77)?)))
-}
-
-/// A client ping and its signature, from its canonical encoding.
+/// A client ping and its signature, from its segment record.
 fn decode_ping(b: &[u8]) -> Option<(Ping, Vec<u8>)> {
-    // kind, window, nullifier, session, node, total, r, s, no attestations.
-    if b.len() != 1 + 8 + 32 + 16 + 8 + 8 + 64 + 4 || b[0] != 2 || b[b.len() - 4..] != [0; 4] {
+    // kind, window, id, session, node, cp, total, r, s.
+    if b.len() != 145 || b[0] != 2 {
         return None;
     }
     let u64_at = |at: usize| u64::from_be_bytes(b[at..at + 8].try_into().unwrap_or_default());
-    let h = crate::hex::lower(&b[41..57]);
-    let session: SessionId = format!(
-        "{}-{}-{}-{}-{}",
-        &h[..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..]
-    )
-    .parse()
-    .ok()?;
     let ping = Ping::new(
         Epoch(u64_at(1)),
-        Nullifier(b[9..41].try_into().ok()?),
-        session,
+        RightId(b[9..41].try_into().ok()?),
+        SessionId::from_bytes(b[41..57].try_into().ok()?),
         StarId(u64_at(57)),
-        u64_at(65),
+        StarId(u64_at(65)),
+        u64_at(73),
     );
-    Some((ping, b[73..137].to_vec()))
+    Some((ping, b[81..145].to_vec()))
 }

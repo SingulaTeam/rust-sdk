@@ -13,31 +13,32 @@
 //! | Module          | Feature  | What it is                                                        |
 //! |-----------------|----------|-------------------------------------------------------------------|
 //! | crate root      | —        | Identifiers, the digests a session signs, the session key exchange |
-//! | `journal`       | —        | Rights, pings and attestations of the shared journal              |
+//! | `journal`       | —        | Rights, pings, acknowledgements and the chain's history           |
 //! | `chain`         | `chain`  | Typed reads of the protocol's contracts                           |
 //! | `zk`            | `zk`     | Anonymous identities, the subscriber group, membership proofs     |
 //! | `client`        | `client` | Control Plane calls, and `client::Singula` over all of it         |
 //!
 //! Most applications start at `client::Singula`: `connect` opens a session
-//! and keeps it — by pings on the day's right, or reports and renewals for a
-//! wallet's session — until it is closed.
+//! on the day's right of one of the subscription's slots and keeps it by
+//! pings until it is closed.
 //!
 //! # The core, by hand
 //!
 //! What a session is made of, should you need the wire formats directly:
 //!
 //! 1. Admission: the day's [`journal::Right`] of one of the subscriber's
-//!    slots, and its [`journal::RightKey`]'s signature over the Control
-//!    Plane's challenge — or, for a wallet's session, a [`SignInMessage`].
+//!    slots — an anonymous proof, or the Orbit owner's delegation — and its
+//!    [`journal::RightKey`]'s signature over the Control Plane's challenge.
 //! 2. Ask for a session, sending the public halves of a fresh
 //!    [`SessionKeypair`] and [`CheckpointKey`].
 //! 3. Open the node's [`SealedCredentials`] with [`SessionKeypair::open`],
 //!    checking them against the signer [`Address`] the node registered on
 //!    chain.
 //! 4. While the session runs, sign a [`journal::Ping`] every few minutes and
-//!    check the attestations each answer carries; a wallet's session signs a
-//!    [`Checkpoint`] whenever the Control Plane asks, and a [`Renewal`] to
-//!    keep the lease.
+//!    check the [`journal::Ack`] each answer carries against the Control
+//!    Plane's signer on chain. To end it early, sign an [`Ending`].
+//!
+//! A wallet signs in with a [`SignInMessage`] to buy and activate Orbits.
 
 #[cfg(feature = "chain")]
 pub mod chain;
@@ -55,7 +56,7 @@ mod signing;
 #[cfg(feature = "zk")]
 pub mod zk;
 
-pub use digest::{Checkpoint, Digest, Ending, Renewal};
+pub use digest::{Digest, Ending};
 pub use id::{
     Address, AddressError, Epoch, RequestId, RequestIdError, SessionId, SessionIdError, StarId,
     UnixTime,

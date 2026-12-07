@@ -1,10 +1,11 @@
-//! The key a slot delegates one day to.
+//! The key a slot's day is delegated to.
 
 use std::fmt;
 
 use hkdf::Hkdf;
 use p256::ecdsa::signature::hazmat::PrehashSigner as _;
 use p256::ecdsa::{Signature, SigningKey};
+use rand_core::{OsRng, RngCore as _};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
@@ -20,13 +21,15 @@ const SALT: &[u8] = b"singula-right-key-v1";
 /// it only keeps the loop finite.
 const MAX_CANDIDATES: u8 = 16;
 
-/// The P-256 key a slot's day is delegated to: bound into the day's
-/// [`Right`](super::Right), it signs the session opens and pings of that day.
+/// The P-256 key a slot's day is delegated to: named in the day's
+/// [`Right`](super::Right), it signs the session opens and pings made under
+/// it.
 ///
-/// It is derived, not generated: every device of a subscription derives the
-/// same key for the same slot and day. Two keys for one slot on one day void
-/// the day's right — only the slot's owner could make a second one, and the
-/// journal cannot tell which came first — so devices must never disagree.
+/// An anonymous right's key is [derived](Self::derive) from the slot's
+/// identity, so every device of a subscription derives the same key for the
+/// same slot and day. A wallet right's key is a device's own,
+/// [generated](Self::generate) once and kept: each device has the Orbit's
+/// owner delegate the slot to its key.
 ///
 /// ```text
 /// prk       = HKDF-Extract(salt = "singula-right-key-v1", ikm = slot secret, 32 bytes)
@@ -39,16 +42,16 @@ const MAX_CANDIDATES: u8 = 16;
 ///
 /// # Security
 ///
-/// The key lives in memory, as the slot secret it comes from does; it is
-/// wiped when dropped. A hardware keystore cannot hold it, because it would
-/// generate a different key on every device.
+/// The key lives in memory and is wiped when dropped. A hardware keystore
+/// cannot hold a derived key, because it would generate a different key on
+/// every device.
 ///
 /// # Examples
 ///
 /// ```
-/// # use singula::Epoch;
+/// # use singula::{Address, Epoch};
 /// # use singula::journal::{JournalParams, RightKey};
-/// let params = JournalParams::new(421_614);
+/// let params = JournalParams::new(421_614, Address([1; 20]), Address([2; 20]));
 /// let today = RightKey::derive(&[7; 32], params, Epoch(170))?;
 /// let again = RightKey::derive(&[7; 32], params, Epoch(170))?;
 /// assert_eq!(today.public_key(), again.public_key());
@@ -56,16 +59,18 @@ const MAX_CANDIDATES: u8 = 16;
 /// ```
 pub struct RightKey {
     key: SigningKey,
-    window: Epoch,
 }
 
-/// Why a right key could not be derived.
+/// Why a right key could not be made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RightKeyError {
     /// No candidate was a valid scalar: in practice, never.
     #[error("no valid P-256 scalar among the derived candidates")]
     NoScalar,
+    /// The bytes given are not a valid P-256 secret key.
+    #[error("not a valid P-256 secret key")]
+    BadSecret,
 }
 
 impl RightKey {
@@ -89,19 +94,51 @@ impl RightKey {
                 .map_err(|_| RightKeyError::NoScalar)?;
             // Rejects zero and anything at or above the group order.
             if let Ok(key) = SigningKey::from_slice(candidate.as_ref()) {
-                return Ok(Self { key, window });
+                return Ok(Self { key });
             }
         }
         Err(RightKeyError::NoScalar)
     }
 
-    /// The day the key is for.
+    /// A fresh random key: a device's key for wallet rights.
     #[must_use]
-    pub const fn window(&self) -> Epoch {
-        self.window
+    pub fn generate() -> Self {
+        loop {
+            let mut secret = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(secret.as_mut());
+            // Out of range once in about 2^32 draws.
+            if let Ok(key) = SigningKey::from_slice(secret.as_ref()) {
+                return Self { key };
+            }
+        }
     }
 
-    /// The public key as the journal writes it: `x` and `y`, 32 bytes each,
+    /// A key kept before, from [`secret_bytes`](Self::secret_bytes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RightKeyError::BadSecret`] if the bytes are zero or not
+    /// below the group order.
+    pub fn from_secret_bytes(secret: &[u8; 32]) -> Result<Self, RightKeyError> {
+        SigningKey::from_slice(secret)
+            .map(|key| Self { key })
+            .map_err(|_| RightKeyError::BadSecret)
+    }
+
+    /// The secret scalar, 32 bytes big-endian, to keep a generated key
+    /// between runs.
+    ///
+    /// # Security
+    ///
+    /// Whoever holds these bytes can sign under every right that names the
+    /// key. Keep them where the application keeps its other secrets; they
+    /// are wiped when the returned value drops.
+    #[must_use]
+    pub fn secret_bytes(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.key.to_bytes().into())
+    }
+
+    /// The public key as records write it: `x` and `y`, 32 bytes each,
     /// big-endian.
     #[must_use]
     pub fn public_key(&self) -> ([u8; 32], [u8; 32]) {
@@ -118,23 +155,19 @@ impl RightKey {
     #[must_use]
     pub fn sign_ping(&self, params: JournalParams, ping: Ping) -> SignedPing {
         let (r, s) = self.sign(&ping.hash(params));
-        SignedPing { ping, r, s }
+        SignedPing::new(ping, r, s)
     }
 
     /// The signature that opens a session at Control Plane `cp`, `r ‖ s`:
     /// over the Control Plane's single-use `challenge` and the public key
-    /// the node's credentials are to be sealed to.
-    ///
-    /// ```text
-    /// SHA-256("singula-open-v1" ‖ chainId ‖ domain ‖ challenge ‖ cp ‖ session key)
-    /// ```
+    /// the node's credentials are to be sealed to; see [`open_digest`].
     ///
     /// # Security
     ///
-    /// A right's proof can be copied — a client hands it to every Control
-    /// Plane it uses — but this signature cannot be made without the key, and
-    /// names the Control Plane and the session key, so a copied proof opens
-    /// nothing.
+    /// A right can be copied — a client hands it to every Control Plane it
+    /// uses, and the settlement publishes it — but this signature cannot be
+    /// made without the key, and names the Control Plane and the session
+    /// key, so a copied right opens nothing.
     #[must_use]
     pub fn sign_open(
         &self,
@@ -163,8 +196,11 @@ impl RightKey {
     }
 }
 
-/// What a right's key signs to open a session at Control Plane `cp`; see
-/// [`RightKey::sign_open`].
+/// What a right's key signs to open a session at Control Plane `cp`:
+///
+/// ```text
+/// SHA-256("singula-open-v1" ‖ chainId ‖ domain ‖ challenge ‖ cp ‖ session key)
+/// ```
 #[must_use]
 pub fn open_digest(
     params: JournalParams,
@@ -182,35 +218,38 @@ pub fn open_digest(
 
 impl fmt::Debug for RightKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RightKey")
-            .field("window", &self.window)
-            .finish_non_exhaustive()
+        f.debug_struct("RightKey").finish_non_exhaustive()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::id::Address;
 
-    const PARAMS: JournalParams = JournalParams::new(421_614);
+    fn params(chain: u64) -> JournalParams {
+        JournalParams::new(chain, Address([1; 20]), Address([2; 20]))
+    }
 
     #[test]
     fn the_derivation_is_pinned() {
-        // A change here changes every subscriber's key for every day, and
-        // devices on the old and new derivation void each other's rights.
-        // Recomputed independently from the formula in the type's docs.
-        let key = RightKey::derive(&[7; 32], PARAMS, Epoch(170)).expect("derives");
+        // A change here changes every subscriber's key for every day.
+        // Recomputed independently from the formula in the type's docs, with
+        // HKDF-SHA256 over the same inputs.
+        let p = params(421_614).with_domain([0xab; 32]);
+        let key = RightKey::derive(&[7; 32], p, Epoch(170)).expect("derives");
         let (x, _) = key.public_key();
-        assert_eq!(
-            hex::encode(x),
-            "c612b9ad6b58a54ea8703612fd507407cc2c0d6054fbaa6b18855c7784d68748"
-        );
+        assert_eq!(hex::encode(x), DERIVED_X);
     }
+
+    /// `x` of the key derived from secret `[7; 32]`, chain 421614, domain
+    /// `[0xab; 32]`, window 170.
+    const DERIVED_X: &str = "bd543bbe78ce673a3a25c6b3ca7ac861d4102ebe310af731cf617be57eb9cf16";
 
     #[test]
     fn slots_days_and_networks_get_different_keys() {
         let key = |secret: u8, chain: u64, window: u64| {
-            RightKey::derive(&[secret; 32], JournalParams::new(chain), Epoch(window))
+            RightKey::derive(&[secret; 32], params(chain), Epoch(window))
                 .expect("derives")
                 .public_key()
         };
@@ -221,8 +260,19 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_key_comes_back() {
+        let key = RightKey::generate();
+        let again = RightKey::from_secret_bytes(&key.secret_bytes()).expect("a valid secret");
+        assert_eq!(key.public_key(), again.public_key());
+        assert_eq!(
+            RightKey::from_secret_bytes(&[0; 32]).err(),
+            Some(RightKeyError::BadSecret)
+        );
+    }
+
+    #[test]
     fn debug_shows_no_secret() {
-        let key = RightKey::derive(&[7; 32], PARAMS, Epoch(170)).expect("derives");
-        assert_eq!(format!("{key:?}"), "RightKey { window: Epoch(170), .. }");
+        let key = RightKey::generate();
+        assert_eq!(format!("{key:?}"), "RightKey { .. }");
     }
 }

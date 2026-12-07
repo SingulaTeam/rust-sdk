@@ -57,8 +57,8 @@ impl fmt::Display for UnixTime {
 /// A session, named by the UUID its node assigned to it.
 ///
 /// Only the canonical lowercase hyphenated form is accepted: the id is hashed
-/// into every checkpoint and renewal, so two spellings of one UUID would sign
-/// different bytes and the Control Plane would refuse one of them.
+/// into every ping and into the session's end, so two spellings of one UUID
+/// would sign different bytes and the Control Plane would refuse one of them.
 ///
 /// ```
 /// # use singula::SessionId;
@@ -91,7 +91,7 @@ impl SessionId {
         &self.0
     }
 
-    /// The UUID's 16 bytes, as the shared journal signs a session.
+    /// The UUID's 16 bytes, as the journal signs a session.
     ///
     /// ```
     /// # use singula::SessionId;
@@ -112,6 +112,30 @@ impl SessionId {
             out[i / 2] |= if i % 2 == 0 { nibble << 4 } else { nibble };
         }
         out
+    }
+}
+
+impl SessionId {
+    /// The session whose UUID is these 16 bytes, as a record carries it.
+    ///
+    /// ```
+    /// # use singula::SessionId;
+    /// let id: SessionId = "8f14e45f-ceea-467f-a8d5-1a2b3c4d5e6f".parse()?;
+    /// assert_eq!(SessionId::from_bytes(id.to_bytes()), id);
+    /// # Ok::<(), singula::SessionIdError>(())
+    /// ```
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::with_capacity(36);
+        for (i, b) in bytes.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                s.push('-');
+            }
+            s.push(char::from(DIGITS[usize::from(b >> 4)]));
+            s.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+        }
+        Self(s)
     }
 }
 
@@ -144,9 +168,8 @@ impl fmt::Display for SessionId {
 
 /// A client-chosen label that pairs a request with its answer.
 ///
-/// It may be any text except one containing a NUL byte: the renewal digest
-/// separates the session id from the request id with a single `0x00`, and a
-/// NUL inside the request id would let two different requests hash alike.
+/// It may be any text except one containing a NUL byte, which digests use to
+/// separate fields: a request id is always safe to hash beside another.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RequestId(String);
 

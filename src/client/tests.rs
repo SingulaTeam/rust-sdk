@@ -1,5 +1,7 @@
 //! Every client call, against the Control Plane in `testing`.
 
+use std::sync::Arc;
+
 use alloy_primitives::{FixedBytes, U256};
 use alloy_sol_types::SolCall as _;
 
@@ -16,6 +18,7 @@ use crate::chain::contracts::{
 use crate::chain::testing::MockRpc;
 use crate::chain::{Chain, Network, Payment, TokenId, TxHash, fee_ceiling};
 use crate::id::{Address, Epoch};
+use crate::journal::{AnonRight, JournalParams, Nullifier, Right, RightKey};
 use crate::zk::{FieldElement, Group, Identity, Prover};
 
 /// The gas fee `GasStation` quotes in these tests, whatever the operation.
@@ -94,7 +97,7 @@ async fn setup_with_slots(
         &U256::ZERO,
     );
     answer_the_set(&mut rpc, slots);
-    answer_the_journal(&mut rpc, &cp, slots);
+    answer_the_journal(&mut rpc, &cp, wallet, slots);
     let mut governor_name = [0u8; 32];
     governor_name[..16].copy_from_slice(b"ProtocolGovernor");
     rpc.answer(
@@ -196,11 +199,21 @@ fn answer_the_set(rpc: &mut MockRpc, slots: u8) {
     );
 }
 
-/// The chain the journal reads: the test identity's slots registered long
-/// ago for an Orbit that outlasts the tests, and the test federation's
-/// Control Planes in `StarRegistry`. The tip is now, so today's tree and
-/// tomorrow's can both be built.
-fn answer_the_journal(rpc: &mut MockRpc, cp: &MockCp, slots: u8) {
+/// The Orbit whose slots joined the set with the test identity's
+/// commitments, held by a stranger.
+const ANON_ORBIT: u64 = 1;
+/// The test wallet's Orbit, activated with no commitments: its slots take
+/// wallet rights.
+const WALLET_ORBIT: u64 = 2;
+/// How many slots [`WALLET_ORBIT`] has.
+const WALLET_SLOTS: u8 = 2;
+
+/// The chain the journal reads: [`ANON_ORBIT`] with three strangers' leaves
+/// and the test identity's first `slots`, [`WALLET_ORBIT`] with none, both
+/// activated long ago for terms that outlast the tests, and the test
+/// federation's Control Planes in `StarRegistry`. The finalized block is two
+/// days ahead, so today's trees and tomorrow's can both be built.
+fn answer_the_journal(rpc: &mut MockRpc, cp: &MockCp, wallet: Address, slots: u8) {
     use alloy_sol_types::SolEvent as _;
     let emit = |rpc: &mut MockRpc, at: Address, block: u64, data: alloy_primitives::LogData| {
         let topics = data.topics().iter().map(|t| t.0).collect();
@@ -217,6 +230,21 @@ fn answer_the_journal(rpc: &mut MockRpc, cp: &MockCp, slots: u8) {
             &U256::ZERO,
         );
     }
+    let nft = addr(testing::NFT);
+    let service_start = 1_000u64;
+    rpc.answer(
+        nft,
+        &ISubscriptionNFT::clockCall {},
+        &alloy(Address([0xc1; 20])),
+    );
+    rpc.answer(
+        nft,
+        &ISubscriptionNFT::SUBSCRIPTION_DURATIONCall {},
+        &(4_000_000_000 - service_start),
+    );
+
+    answer_the_control_planes(rpc, cp);
+
     let (identity, _) = member();
     let leaves: Vec<U256> =
         [111u64, 222, 333]
@@ -226,10 +254,41 @@ fn answer_the_journal(rpc: &mut MockRpc, cp: &MockCp, slots: u8) {
                 U256::from_be_bytes(identity.for_slot(slot).commitment().to_be_bytes())
             }))
             .collect();
+    let orbits = [
+        (
+            ANON_ORBIT,
+            addr("0x00000000000000000000000000000000000000ee"),
+            u8::try_from(leaves.len()).expect("a few leaves"),
+        ),
+        (WALLET_ORBIT, wallet, WALLET_SLOTS),
+    ];
+    for (token, holder, count) in orbits {
+        let minted = ISubscriptionNFT::SubscriptionMinted {
+            recipient: alloy(holder),
+            tokenId: U256::from(token),
+            payWithEcho: false,
+            slots: count,
+        };
+        emit(rpc, nft, 3, minted.encode_log_data());
+        let activated = ISubscriptionNFT::SubscriptionActivated {
+            tokenId: U256::from(token),
+            holder: alloy(holder),
+            activatedAt: U256::from(service_start),
+            expiresAt: U256::from(4_000_000_000u64),
+        };
+        emit(rpc, nft, 3, activated.encode_log_data());
+        rpc.answer(
+            nft,
+            &ISubscriptionNFT::serviceStartCall {
+                tokenId: U256::from(token),
+            },
+            &U256::from(service_start),
+        );
+    }
     for (index, commitment) in leaves.into_iter().enumerate() {
         let registered = ISubscriberRegistry::Registered {
             index: U256::from(index),
-            tokenId: U256::from(1),
+            tokenId: U256::from(ANON_ORBIT),
             commitment,
         };
         emit(
@@ -239,14 +298,23 @@ fn answer_the_journal(rpc: &mut MockRpc, cp: &MockCp, slots: u8) {
             registered.encode_log_data(),
         );
     }
-    rpc.answer(
-        addr(testing::NFT),
-        &ISubscriptionNFT::expiresAtCall {
-            tokenId: U256::from(1),
-        },
-        &U256::from(4_000_000_000u64),
-    );
+    cp.state().journal.owners.insert(WALLET_ORBIT, wallet);
 
+    rpc.times.insert(2, 1_000);
+    rpc.times.insert(3, 1_000);
+    rpc.block = 10;
+    rpc.times
+        .insert(10, crate::id::UnixTime::now().0 + 2 * 86_400);
+}
+
+/// The test federation's Control Planes in `StarRegistry`: created in
+/// block 2 and made Control Planes.
+fn answer_the_control_planes(rpc: &mut MockRpc, cp: &MockCp) {
+    use alloy_sol_types::SolEvent as _;
+    let emit = |rpc: &mut MockRpc, at: Address, block: u64, data: alloy_primitives::LogData| {
+        let topics = data.topics().iter().map(|t| t.0).collect();
+        rpc.emit(at, block, topics, data.data.to_vec());
+    };
     let stars = addr("0xced082443d1787e8014d2747f463ff9f2888447c");
     let members = cp.state().journal.members();
     for (id, signer) in &members {
@@ -263,24 +331,42 @@ fn answer_the_journal(rpc: &mut MockRpc, cp: &MockCp, slots: u8) {
             withSlashing: false,
         };
         emit(rpc, stars, 2, promoted.encode_log_data());
-    }
-    rpc.times.insert(2, 1_000);
-    rpc.times.insert(3, 1_000);
-    rpc.block = 10;
-    rpc.times
-        .insert(10, crate::id::UnixTime::now().0 + 2 * 86_400);
-    let version = crate::journal::RegistryVersion::new(
-        crate::journal::RegistryVersionId::new(
-            testing::CHAIN_ID,
+        rpc.answer(
             stars,
-            2,
-            &MockRpc::header_of(2).hash,
-        ),
-        2,
-        crate::id::UnixTime(1_000),
-        members,
+            &IStarRegistry::getStarCall {
+                starId: U256::from(id.0),
+            },
+            &IStarRegistry::StarInfo {
+                owner: alloy(addr("0x00000000000000000000000000000000000000ee")),
+                signer: alloy(*signer),
+                role: 2,
+                registerEpoch: 1,
+            },
+        );
+    }
+}
+
+/// The journal's parameters on the test chain.
+fn params() -> JournalParams {
+    JournalParams::new(
+        testing::CHAIN_ID,
+        crate::chain::testing::JOURNAL_SETTLEMENT,
+        Network::ARBITRUM_SEPOLIA.directory,
+    )
+}
+
+/// An anonymous right of the day, with its key. The test Control Plane
+/// checks the key's signatures, not the proof.
+fn right(nullifier: u8) -> (Right, Arc<RightKey>) {
+    let key = RightKey::derive(&[nullifier; 32], params(), Epoch(window())).expect("derives");
+    let right = AnonRight::new(
+        Epoch(window()),
+        0,
+        Nullifier([nullifier; 32]),
+        key.public_key(),
+        [[0; 32]; 8],
     );
-    cp.state().journal.recorded_as(version);
+    (right.into(), Arc::new(key))
 }
 
 /// An identity, and a group it belongs to.
@@ -315,8 +401,10 @@ async fn refuses_credentials_from_a_node_other_than_the_registered_one() {
     let (cp_state, cp, chain) = setup(wallet.address()).await;
     // The relaying Control Plane swaps in a node key of its own.
     cp_state.state().node_signer = crate::eth::random_key();
-    let auth = WalletAuth::sign(&wallet, CP).await.expect("signs");
-    let result = cp.open_session(&chain, SessionRequest::wallet(auth)).await;
+    let (right, key) = right(5);
+    let result = cp
+        .open_session(&chain, SessionRequest::on_right(right, key, params()))
+        .await;
     assert!(
         matches!(result, Err(ClientError::Open(crate::OpenError::WrongNode))),
         "{result:?}"
@@ -324,7 +412,7 @@ async fn refuses_credentials_from_a_node_other_than_the_registered_one() {
 }
 
 #[tokio::test]
-async fn runs_a_wallet_session_and_ends_it() {
+async fn signs_in_and_ends_a_session_with_its_own_key() {
     let wallet = LocalWallet::random();
     let (cp_state, cp, chain) = setup(wallet.address()).await;
     let auth = WalletAuth::sign(&wallet, CP).await.expect("signs");
@@ -335,16 +423,13 @@ async fn runs_a_wallet_session_and_ends_it() {
         (true, Some(TokenId(11)))
     );
 
-    let mut session = cp
-        .open_session(&chain, SessionRequest::wallet(auth.clone()))
+    let (right, key) = right(5);
+    let session = cp
+        .open_session(&chain, SessionRequest::on_right(right, key, params()))
         .await
         .expect("opens");
-    assert_eq!(session.wallet(), Some(wallet.address()));
-    cp.report(&mut session, Traffic { up: 1, down: 2 })
-        .await
-        .expect("accepted");
     let id = session.id().to_string();
-    cp.end_session(&auth, session, Traffic { up: 1, down: 2 })
+    cp.end_session(session, Traffic { up: 1, down: 2 })
         .await
         .expect("ends");
     assert_eq!(cp_state.state().ended, [id]);
@@ -534,16 +619,32 @@ async fn singula_with_slots(
     )
 }
 
-/// Pings and reports every tick, and renews almost at once: the session the
-/// mock opens runs for an hour.
+/// Pings every tick.
 fn quick() -> super::Timing {
     super::Timing {
         ping_every: std::time::Duration::from_millis(100),
         ping_retry: std::time::Duration::from_millis(100),
-        report_every: std::time::Duration::from_millis(100),
-        renew_ahead: std::time::Duration::from_secs(3_599),
-        renew_retry: std::time::Duration::from_millis(100),
     }
+}
+
+/// Whether `e` is an acknowledgement by Control Plane `cp`.
+fn acknowledged_by(e: &super::Event, cp: crate::id::StarId) -> bool {
+    matches!(e, super::Event::Acknowledged { ack, .. } if ack.cp == cp)
+}
+
+/// Reads events until the connection ends, and says why.
+async fn end_of(conn: &mut super::Connection) -> super::EndReason {
+    let ended = async {
+        while let Some(event) = conn.next_event().await {
+            if let super::Event::Ended(reason) = event {
+                return reason;
+            }
+        }
+        panic!("the connection stopped without ending");
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), ended)
+        .await
+        .expect("in time")
 }
 
 /// Reads events until `want` matches one, failing on an end.
@@ -615,12 +716,8 @@ async fn a_session_on_a_right_pings_until_closed_then_ends_with_its_own_key() {
         (conn.node(), conn.tunnel().address.as_str()),
         (NODE, NODE_ADDRESS)
     );
-    until(
-        &mut conn,
-        |e| matches!(e, super::Event::Pinged { control_plane, .. } if *control_plane == CP),
-    )
-    .await;
-    until(&mut conn, |e| matches!(e, super::Event::Pinged { .. })).await;
+    until(&mut conn, |e| acknowledged_by(e, CP)).await;
+    until(&mut conn, |e| acknowledged_by(e, CP)).await;
 
     let id = conn.id().to_string();
     let pinged = cp_state.state().journal.pings.len();
@@ -638,17 +735,34 @@ async fn a_session_on_a_right_pings_until_closed_then_ends_with_its_own_key() {
     assert_eq!(s.ended, [id], "ended, not left to expire");
 }
 
+/// A second Control Plane of the test federation, as Star 9, known to
+/// `singula`.
+async fn second_control_plane(
+    first: &MockCp,
+    singula: super::Singula<MockRpc, super::store::MemoryStore>,
+) -> (
+    MockCp,
+    super::Singula<MockRpc, super::store::MemoryStore>,
+    crate::id::StarId,
+) {
+    let star = crate::id::StarId(9);
+    let other = MockCp::new();
+    let journal = first.state().journal.as_member(star);
+    other.state().journal = journal;
+    other.state().node_signer = first.state().node_signer.clone();
+    let singula = singula.with_control_plane(other.serve_as(star).await);
+    (other, singula, star)
+}
+
 #[tokio::test]
-async fn pings_move_to_a_control_plane_that_shows_a_majority() {
-    // One that reaches none, and one that claims one it does not have.
-    for failing in [testing::Acks::Short, testing::Acks::Forged] {
+async fn an_unacknowledged_ping_goes_to_the_others_and_then_the_connection_ends() {
+    for failing in [testing::Acks::Refused, testing::Acks::Forged] {
         let wallet = LocalWallet::random();
         let (cp_state, singula) = singula(&wallet).await;
-        // A second Control Plane of the same federation.
-        let other = MockCp::new();
-        other.state().journal = cp_state.state().journal.clone();
-        let other_star = crate::id::StarId(9);
-        let singula = singula.with_control_plane(other.serve_as(other_star).await);
+        let (other, singula, other_star) = second_control_plane(&cp_state, singula).await;
+        let started = crate::id::UnixTime::now();
+        let time = testing::ManualTime::at(started);
+        let singula = singula.with_time(time.clone());
 
         let options = super::ConnectOptions::new()
             .control_plane(CP)
@@ -657,20 +771,65 @@ async fn pings_move_to_a_control_plane_that_shows_a_majority() {
             .connect(&wallet, options, Traffic::default)
             .await
             .expect("connects");
-        until(
-            &mut conn,
-            |e| matches!(e, super::Event::Pinged { control_plane, .. } if *control_plane == CP),
-        )
-        .await;
+        until(&mut conn, |e| acknowledged_by(e, CP)).await;
 
+        // The session's Control Plane stops acknowledging: each ping goes
+        // to the other, which passes it on and acknowledges none.
         other.state().journal.rights = cp_state.state().journal.rights.clone();
         cp_state.state().journal.acks = failing;
-        until(&mut conn, |e| {
-            matches!(e, super::Event::Pinged { control_plane, .. } if *control_plane == other_star)
-        })
-        .await;
+        until(&mut conn, |e| matches!(e, super::Event::PingFailed { .. })).await;
+        until(&mut conn, |_| !other.state().journal.passed.is_empty()).await;
+        assert!(
+            other.state().journal.pings.is_empty(),
+            "another session's ping is not the other's to acknowledge"
+        );
+
+        // Past two thirds of the acknowledgement lag, the client gives up on
+        // it, before the node would close the session.
+        time.set(crate::id::UnixTime(started.0 + 601));
+        assert_eq!(
+            end_of(&mut conn).await,
+            super::EndReason::Unacknowledged { control_plane: CP },
+            "{failing:?}"
+        );
+
+        // Reconnecting around it opens at the other.
+        cp_state.state().journal.acks = testing::Acks::Signed;
+        let options = super::ConnectOptions::new().avoid(CP).timing(quick());
+        let mut conn = singula
+            .connect(&wallet, options, Traffic::default)
+            .await
+            .expect("connects elsewhere");
+        assert_eq!(conn.control_plane(), other_star);
+        until(&mut conn, |e| acknowledged_by(e, other_star)).await;
         conn.close().await;
     }
+}
+
+#[tokio::test]
+async fn a_control_plane_not_admitting_passes_the_session_to_another() {
+    let wallet = LocalWallet::random();
+    let (cp_state, singula) = singula(&wallet).await;
+    let (other, singula, other_star) = second_control_plane(&cp_state, singula).await;
+    cp_state.state().journal.admitting = false;
+
+    let conn = singula
+        .connect(&wallet, super::ConnectOptions::new(), Traffic::default)
+        .await
+        .expect("connects at the one admitting");
+    assert_eq!(conn.control_plane(), other_star);
+    assert_eq!(cp_state.state().journal.opened_on_right, 0);
+    assert_eq!(other.state().journal.opened_on_right, 1);
+    conn.close().await;
+
+    other.state().journal.admitting = false;
+    let result = singula
+        .connect(&wallet, super::ConnectOptions::new(), Traffic::default)
+        .await;
+    assert!(
+        matches!(result, Err(ClientError::NotAdmitting)),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -699,19 +858,8 @@ async fn ends_when_the_network_closes_it_and_leaves_a_busy_slot() {
         .journal
         .statuses
         .insert(conn.id().to_string(), (2, "overlap".into()));
-    let ended = async {
-        while let Some(event) = conn.next_event().await {
-            if let super::Event::Ended(reason) = event {
-                return reason;
-            }
-        }
-        panic!("the connection stopped without ending");
-    };
-    let reason = tokio::time::timeout(std::time::Duration::from_secs(10), ended)
-        .await
-        .expect("in time");
     assert_eq!(
-        reason,
+        end_of(&mut conn).await,
         super::EndReason::ClosedByNetwork(crate::journal::CloseReason::Overlap)
     );
 
@@ -742,13 +890,13 @@ async fn carries_a_session_past_midnight_on_the_next_days_right() {
         .connect(&wallet, options, Traffic::default)
         .await
         .expect("connects");
-    until(&mut conn, |e| matches!(e, super::Event::Pinged { .. })).await;
+    until(&mut conn, |e| acknowledged_by(e, CP)).await;
 
     // A minute and more past midnight, the next day's right takes over.
     time.set(crate::id::UnixTime(end.0 + 61));
     until(
         &mut conn,
-        |e| matches!(e, super::Event::Pinged { total, .. } if *total < 30),
+        |e| matches!(e, super::Event::Acknowledged { total, .. } if *total < 30),
     )
     .await;
     let (last, rights) = {
@@ -773,19 +921,66 @@ async fn carries_a_session_past_midnight_on_the_next_days_right() {
 }
 
 #[tokio::test]
-async fn a_wallet_session_ends_at_the_control_plane_on_close() {
+async fn a_wallets_own_slots_open_on_rights_it_delegates_once() {
     let wallet = LocalWallet::random();
     let (cp_state, singula) = singula(&wallet).await;
-    let options = super::ConnectOptions::new()
-        .control_plane(CP)
-        .access(super::Access::Wallet);
-    let conn = singula
-        .connect(&wallet, options, Traffic::default)
+    let options = || {
+        super::ConnectOptions::new()
+            .control_plane(CP)
+            .access(super::Access::Wallet)
+            .timing(quick())
+    };
+    let mut conn = singula
+        .connect(&wallet, options(), Traffic::default)
         .await
-        .expect("connects");
-    let id = conn.id().to_string();
+        .expect("connects on a wallet right");
+    until(&mut conn, |e| acknowledged_by(e, CP)).await;
+
+    // The delegation is kept for the Orbit's term: one per slot used.
+    let records = super::records::Records(&singula.inner.store);
+    let mut kept = 0;
+    for slot in 0..u32::from(WALLET_SLOTS) {
+        if let Some(d) = records
+            .wallet_key(testing::CHAIN_ID, wallet.address(), WALLET_ORBIT, slot)
+            .await
+            .expect("reads")
+        {
+            assert!(d.not_after.0 > window() + 365, "to the end of the term");
+            kept += 1;
+        }
+    }
+    assert_eq!(kept, 1);
+
+    // Both slots carry a session at once; a third has none to go on.
+    let second = singula
+        .connect(&wallet, options(), Traffic::default)
+        .await
+        .expect("connects on the other slot");
+    let third = singula.connect(&wallet, options(), Traffic::default).await;
+    assert!(matches!(third, Err(ClientError::NoFreeSlot)), "{third:?}");
+    assert_eq!(cp_state.state().journal.rights.len(), 2, "a right per slot");
+    second.close().await;
     conn.close().await;
-    assert_eq!(cp_state.state().ended, [id]);
+}
+
+#[tokio::test]
+async fn a_wallet_without_its_own_slots_has_no_wallet_rights() {
+    let wallet = LocalWallet::random();
+    let (_, singula) = singula(&wallet).await;
+    let stranger = LocalWallet::random();
+    let result = singula
+        .connect(
+            &stranger,
+            super::ConnectOptions::new()
+                .control_plane(CP)
+                .access(super::Access::Wallet),
+            Traffic::default,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ClientError::NoWalletSlot)),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -814,41 +1009,6 @@ fn epoch_start(w: u64) -> crate::id::UnixTime {
         epoch_length: std::time::Duration::from_secs(86_400),
     };
     clock.epoch_start(Epoch(w)).expect("in range")
-}
-
-#[tokio::test]
-async fn ends_when_renewal_is_refused_until_expiry() {
-    let wallet = LocalWallet::random();
-    let (cp_state, singula) = singula(&wallet).await;
-    let time = testing::ManualTime::at(crate::id::UnixTime::now());
-    cp_state.state().clock = Some(time.clone());
-    let singula = singula.with_time(time.clone());
-
-    let options = super::ConnectOptions::new()
-        .control_plane(CP)
-        .access(super::Access::Wallet)
-        .timing(quick());
-    let mut conn = singula
-        .connect(&wallet, options, Traffic::default)
-        .await
-        .expect("connects");
-    cp_state.state().refuse_renewals = true;
-    until(&mut conn, |e| matches!(e, super::Event::RenewalFailed(_))).await;
-
-    // An hour on, the session has run out.
-    time.set(crate::id::UnixTime(crate::id::UnixTime::now().0 + 3_601));
-    let ended = async {
-        while let Some(event) = conn.next_event().await {
-            if let super::Event::Ended(reason) = event {
-                return reason;
-            }
-        }
-        panic!("the connection stopped without ending");
-    };
-    let reason = tokio::time::timeout(std::time::Duration::from_secs(10), ended)
-        .await
-        .expect("in time");
-    assert_eq!(reason, super::EndReason::Expired);
 }
 
 #[tokio::test]
@@ -916,36 +1076,26 @@ mod journal {
 
     use super::*;
     use crate::client::testing::Acks;
-    use crate::id::{SessionId, StarId, UnixTime};
-    use crate::journal::{
-        AckError, CloseReason, JournalParams, Nullifier, Ping, Right, RightKey, SessionStatus,
-    };
-
-    const PARAMS: JournalParams = JournalParams::new(testing::CHAIN_ID);
-
-    /// A right of the test identity's day, with its key. The test Control
-    /// Plane checks the key's signatures, not the proof.
-    fn right(nullifier: u8) -> (Right, Arc<RightKey>) {
-        let key = RightKey::derive(&[nullifier; 32], PARAMS, Epoch(window())).expect("derives");
-        let right = Right::new(
-            Epoch(window()),
-            0,
-            Nullifier([nullifier; 32]),
-            key.public_key(),
-            [[0; 32]; 8],
-        );
-        (right, Arc::new(key))
-    }
+    use crate::id::{SessionId, StarId};
+    use crate::journal::{CloseReason, Ping, Right, RightKey, SessionStatus, SignedPing};
 
     fn ping(
         right: &Right,
         key: &RightKey,
         session: &SessionId,
+        cp: StarId,
         total: u64,
-    ) -> crate::journal::SignedPing {
+    ) -> SignedPing {
         key.sign_ping(
-            PARAMS,
-            Ping::new(right.window, right.nullifier, session.clone(), NODE, total),
+            params(),
+            Ping::new(
+                right.window(),
+                right.id(params()),
+                session.clone(),
+                NODE,
+                cp,
+                total,
+            ),
         )
     }
 
@@ -955,24 +1105,28 @@ mod journal {
         let (mock, cp, chain) = setup(wallet).await;
         let (right, key) = right(5);
         let session = cp
-            .open_session(&chain, SessionRequest::on_right(right.clone(), key, PARAMS))
+            .open_session(
+                &chain,
+                SessionRequest::on_right(right.clone(), key, params()),
+            )
             .await
             .expect("the right opens a session");
         let tunnel = TunnelSettings::decode(session.credentials()).expect("decodes");
         assert_eq!(tunnel.address, NODE_ADDRESS);
+        assert_eq!(session.admitted_by(), CP);
         let s = mock.state();
         assert_eq!(s.journal.opened_on_right, 1);
-        assert!(s.journal.rights.contains_key(&right.nullifier.0));
+        assert!(s.journal.rights.contains_key(&right.id(params()).0));
     }
 
     #[tokio::test]
     async fn refuses_a_challenge_naming_another_control_plane() {
         let wallet = LocalWallet::random().address();
         let (mock, cp, chain) = setup(wallet).await;
-        mock.state().journal.challenge_names = StarId(99);
+        mock.state().journal.challenge_names = Some(StarId(99));
         let (right, key) = right(5);
         let result = cp
-            .open_session(&chain, SessionRequest::on_right(right, key, PARAMS))
+            .open_session(&chain, SessionRequest::on_right(right, key, params()))
             .await;
         assert!(
             matches!(result, Err(ClientError::Untrusted(_))),
@@ -986,60 +1140,70 @@ mod journal {
     }
 
     #[tokio::test]
-    async fn a_ping_is_committed_by_a_checked_majority() {
+    async fn a_ping_is_acknowledged_by_its_control_planes_signer() {
         let wallet = LocalWallet::random().address();
         let (mock, cp, chain) = setup(wallet).await;
         let (right, key) = right(5);
         let session = cp
             .open_session(
                 &chain,
-                SessionRequest::on_right(right.clone(), Arc::clone(&key), PARAMS),
+                SessionRequest::on_right(right.clone(), Arc::clone(&key), params()),
             )
             .await
             .expect("opens");
-        let versions = mock.state().journal.versions();
-        let signed = ping(&right, &key, session.id(), 300);
+        let signed = ping(&right, &key, session.id(), CP, 300);
         let traffic = Traffic { up: 10, down: 20 };
 
         let ack = cp
-            .ping(PARAMS, &signed, traffic, None)
+            .ping(&chain, params(), &signed, traffic, None)
             .await
-            .expect("taken");
-        let committed = ack
-            .committed(&versions, PARAMS, UnixTime::now())
-            .expect("a majority");
-        assert_eq!(committed.version, versions.latest().id);
+            .expect("taken")
+            .expect("acknowledged");
+        assert!(ack.acknowledges(&signed.ping));
+        assert_eq!((ack.cp, ack.total), (CP, 300));
         assert_eq!(
             mock.state().journal.pings.last().map(|p| p.total),
             Some(300)
         );
 
-        mock.state().journal.acks = Acks::Short;
-        let ack = cp
-            .ping(PARAMS, &signed, traffic, None)
-            .await
-            .expect("taken");
-        assert!(matches!(
-            ack.committed(&versions, PARAMS, UnixTime::now()),
-            Err(AckError::NoQuorum { .. })
-        ));
-
-        mock.state().journal.acks = Acks::Forged;
-        let ack = cp
-            .ping(PARAMS, &signed, traffic, None)
-            .await
-            .expect("taken");
-        assert!(matches!(
-            ack.committed(&versions, PARAMS, UnixTime::now()),
-            Err(AckError::BadAttestation(_))
-        ));
-
-        mock.state().journal.acks = Acks::OtherPing;
-        let result = cp.ping(PARAMS, &signed, traffic, None).await;
+        mock.state().journal.acks = Acks::Refused;
+        let result = cp.ping(&chain, params(), &signed, traffic, None).await;
         assert!(
-            matches!(result, Err(ClientError::Untrusted(_))),
+            matches!(result, Err(ClientError::Refused { .. })),
             "{result:?}"
         );
+
+        for lie in [Acks::Forged, Acks::OtherPing] {
+            mock.state().journal.acks = lie;
+            let result = cp.ping(&chain, params(), &signed, traffic, None).await;
+            assert!(
+                matches!(result, Err(ClientError::Untrusted(_))),
+                "{lie:?}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn another_sessions_ping_is_passed_on_unacknowledged() {
+        let wallet = LocalWallet::random().address();
+        let (mock, cp, chain) = setup(wallet).await;
+        let (right, key) = right(5);
+        let session = cp
+            .open_session(
+                &chain,
+                SessionRequest::on_right(right.clone(), Arc::clone(&key), params()),
+            )
+            .await
+            .expect("opens");
+        // A ping naming another Control Plane, as a client whose own does
+        // not answer sends it.
+        let signed = ping(&right, &key, session.id(), StarId(9), 300);
+        let answer = cp
+            .ping(&chain, params(), &signed, Traffic::default(), None)
+            .await
+            .expect("taken");
+        assert!(answer.is_none());
+        assert_eq!(mock.state().journal.passed.len(), 1);
     }
 
     #[tokio::test]
@@ -1048,25 +1212,34 @@ mod journal {
         let (mock, cp, chain) = setup(wallet).await;
         let (today, key) = right(5);
         let session = cp
-            .open_session(&chain, SessionRequest::on_right(today, key, PARAMS))
+            .open_session(&chain, SessionRequest::on_right(today, key, params()))
             .await
             .expect("opens");
         let (tomorrow, next_key) = right(6);
-        let first = ping(&tomorrow, &next_key, session.id(), 30);
+        let first = ping(&tomorrow, &next_key, session.id(), CP, 30);
 
-        let refused = cp.ping(PARAMS, &first, Traffic::default(), None).await;
+        let refused = cp
+            .ping(&chain, params(), &first, Traffic::default(), None)
+            .await;
         assert!(
             matches!(refused, Err(ClientError::Refused { .. })),
             "an unknown right's ping"
         );
-        cp.ping(PARAMS, &first, Traffic::default(), Some(&tomorrow))
-            .await
-            .expect("taken with its right");
+        cp.ping(
+            &chain,
+            params(),
+            &first,
+            Traffic::default(),
+            Some(&tomorrow),
+        )
+        .await
+        .expect("taken with its right")
+        .expect("acknowledged");
         assert!(
             mock.state()
                 .journal
                 .rights
-                .contains_key(&tomorrow.nullifier.0)
+                .contains_key(&tomorrow.id(params()).0)
         );
     }
 
@@ -1118,8 +1291,8 @@ async fn connections_and_calls_can_be_spawned() {
     send(&singula.choose_control_plane());
     send(&singula.identities(&wallet));
     let (_, cp, chain) = setup(wallet.address()).await;
-    let auth = WalletAuth::sign(&wallet, CP).await.expect("signs");
-    send(&cp.open_session(&chain, SessionRequest::wallet(auth)));
+    let (right, key) = right(5);
+    send(&cp.open_session(&chain, SessionRequest::on_right(right, key, params())));
 }
 
 #[tokio::test]
@@ -1218,7 +1391,7 @@ async fn pings_wait_an_interval_first_and_retry_a_failure_sooner() {
         ping_retry: std::time::Duration::from_millis(100),
         ..quick()
     };
-    cp_state.state().journal.acks = testing::Acks::Short;
+    cp_state.state().journal.acks = testing::Acks::Refused;
     let options = super::ConnectOptions::new()
         .control_plane(CP)
         .timing(timing);
@@ -1233,7 +1406,7 @@ async fn pings_wait_an_interval_first_and_retry_a_failure_sooner() {
         "a ping right at opening"
     );
 
-    // A ping that reaches no majority is tried again well before the next
+    // A ping its Control Plane does not acknowledge is tried again well before the next
     // interval: three failures inside six seconds, where intervals alone
     // would take nine.
     let three_failures = async {

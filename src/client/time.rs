@@ -2,8 +2,9 @@
 
 use crate::id::UnixTime;
 
-/// The time the client acts on: which epoch it is, and whether a session
-/// is due for renewal or past its expiry.
+/// The time the client acts on: which epoch it is, so which day's right a
+/// session runs on, and how long its Control Plane has gone without
+/// acknowledging it.
 ///
 /// The system clock unless told otherwise. A device whose clock is wrong
 /// can supply a corrected one — the Control Plane's, say, from

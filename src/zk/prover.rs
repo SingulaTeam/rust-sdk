@@ -15,7 +15,7 @@ use super::field::FieldElement;
 use super::group::{Group, MAX_DEPTH};
 use super::identity::Identity;
 use super::witness::{Graph, GraphError};
-use crate::journal::{Nullifier, Right};
+use crate::journal::{AnonRight, Nullifier};
 
 /// Semaphore's proving key for trees up to 2^16 members: the artifact PSE
 /// publishes for Semaphore 4.13.0 from its trusted setup, byte for byte. The
@@ -32,7 +32,7 @@ pub(crate) const GRAPH: &[u8] = include_bytes!("../../zk/semaphore-16.graph");
 /// # Examples
 ///
 /// ```no_run
-/// # use singula::Epoch;
+/// # use singula::{Address, Epoch};
 /// # use singula::journal::JournalParams;
 /// # use singula::zk::{Claim, Group, Identity, Prover};
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -41,7 +41,7 @@ pub(crate) const GRAPH: &[u8] = include_bytes!("../../zk/semaphore-16.graph");
 /// let prover = Prover::new()?;
 /// let identity = Identity::from_signature(&signature);
 /// let group = Group::new(&members)?;
-/// let key = identity.right_key(JournalParams::new(421_614), Epoch(170))?;
+/// let key = identity.right_key(JournalParams::new(421_614, Address([1; 20]), Address([2; 20])), Epoch(170))?;
 /// let claim = Claim::Right { window: Epoch(170), key: key.public_key() };
 /// let proof = prover.prove(&identity, &group, claim)?;
 /// # let _ = proof;
@@ -103,14 +103,14 @@ pub struct AccessProof {
 }
 
 impl AccessProof {
-    /// The day's [`Right`] this proof makes, against the window's tree state
-    /// `state_index`.
+    /// The day's [`AnonRight`] this proof makes, against the window's tree
+    /// at history `position`.
     #[must_use]
-    pub fn to_right(&self, state_index: u32) -> Right {
+    pub fn to_right(&self, position: u64) -> AnonRight {
         let Claim::Right { window, key } = self.claim;
-        Right::new(
+        AnonRight::new(
             window,
-            state_index,
+            position,
             Nullifier(self.nullifier.to_be_bytes()),
             key,
             self.points,

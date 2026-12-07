@@ -36,15 +36,20 @@ pub enum Claim {
 }
 
 impl Claim {
-    /// The scope, as the circuit takes it: Semaphore's hash of the 256-bit value.
-    pub(crate) fn scope(self) -> FieldElement {
+    /// The scope, as the circuit takes it: Semaphore's hash of the 256-bit
+    /// value. A public signal of the proof: what a verifier rebuilds.
+    #[must_use]
+    pub fn scope(self) -> FieldElement {
         match self {
             Self::Right { window, .. } => FieldElement::semaphore_hash(&right_scope(window)),
         }
     }
 
-    /// The message, as the circuit takes it.
-    pub(crate) fn message(self) -> FieldElement {
+    /// The message, as the circuit takes it: Semaphore's hash of the
+    /// 256-bit value. A public signal of the proof: what a verifier
+    /// rebuilds.
+    #[must_use]
+    pub fn message(self) -> FieldElement {
         match self {
             Self::Right { window, key } => {
                 FieldElement::semaphore_hash(&right_message(window, &key))

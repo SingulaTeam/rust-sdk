@@ -47,9 +47,7 @@ use alloy_sol_types::SolCall;
 pub use deployment::{Clock, Contracts, Deployment, Network};
 #[cfg(feature = "http")]
 pub use http::HttpRpc;
-pub use journal::{RegistryHistory, SubscriberLeaf, SubscriberLog};
-#[cfg(feature = "zk")]
-pub use journal::{WindowTree, WindowTreeError};
+pub use journal::{ACK_LAG_DEFAULT, ChainHistory};
 pub use payments::{GasOp, Payment, fee_ceiling};
 pub use rpc::{Block, Header, Log, LogFilter, Rpc, RpcError};
 pub use stars::{ControlPlane, Role, Star};
@@ -90,6 +88,10 @@ pub enum ChainError {
     /// A contract returned a value outside what the protocol allows.
     #[error("{0} returned a value out of range")]
     OutOfRange(&'static str),
+    /// The chain's history does not hold together: it was read from too
+    /// late a block, or a log is missing.
+    #[error("the chain's history does not hold together: {0}")]
+    History(#[from] crate::journal::HistoryError),
 }
 
 impl<R: Rpc> Chain<R> {
@@ -144,22 +146,41 @@ impl<R: Rpc> Chain<R> {
     /// Returns [`ChainError::NotDeployed`] if the directory names none, and
     /// [`ChainError`] if it cannot be read.
     pub async fn protocol_governor(&self) -> Result<Address, ChainError> {
-        let mut name = [0u8; 32];
-        name[..PROTOCOL_GOVERNOR.len()].copy_from_slice(PROTOCOL_GOVERNOR.as_bytes());
-        let a = self
-            .read(
-                self.network.directory,
-                ISingulaProtocol::contractForCall { name: name.into() },
-                Block::Latest,
-                "contractFor",
-            )
-            .await?;
-        required(entry(a), PROTOCOL_GOVERNOR)
+        let a = contract_for(&self.rpc, self.network, PROTOCOL_GOVERNOR).await?;
+        required(a, PROTOCOL_GOVERNOR)
+    }
+
+    /// The network this chain was connected to.
+    #[must_use]
+    pub fn network(&self) -> Network {
+        self.network
     }
 }
 
 /// The governor's name in the directory.
 const PROTOCOL_GOVERNOR: &str = "ProtocolGovernor";
+
+/// The settlement contract's name in the directory.
+const JOURNAL_SETTLEMENT: &str = "JournalSettlement";
+
+/// The contract the directory names `name`, if it names one.
+async fn contract_for<R: Rpc>(
+    rpc: &R,
+    network: Network,
+    name: &str,
+) -> Result<Option<Address>, ChainError> {
+    let mut key = [0u8; 32];
+    key[..name.len()].copy_from_slice(name.as_bytes());
+    let a = read(
+        rpc,
+        network.directory,
+        ISingulaProtocol::contractForCall { name: key.into() },
+        Block::Latest,
+        "contractFor",
+    )
+    .await?;
+    Ok(entry(a))
+}
 
 /// The deployment `network`'s directory publishes now.
 async fn read_deployment<R: Rpc>(rpc: &R, network: Network) -> Result<Deployment, ChainError> {
@@ -198,6 +219,7 @@ async fn read_deployment<R: Rpc>(rpc: &R, network: Network) -> Result<Deployment
         echo_token: entry(s.echoToken),
         usdc_token: entry(s.usdcToken),
         gas_station: entry(s.gasStation),
+        journal_settlement: contract_for(rpc, network, JOURNAL_SETTLEMENT).await?,
     };
     Ok(Deployment {
         chain_id: reported,
@@ -307,6 +329,7 @@ mod tests {
                     echo_token: None,
                     usdc_token: None,
                     gas_station: None,
+                    journal_settlement: None,
                 },
             },
         };
@@ -480,12 +503,12 @@ mod tests {
             .lock()
             .expect("not poisoned")
             .clone();
-        // The directory read used the newest block; every page used one fixed block.
+        // The directory reads used the newest block; every page used one fixed block.
         assert!(
-            seen[1..].iter().all(|b| *b == Block::Number(1_000)),
+            seen[2..].iter().all(|b| *b == Block::Number(1_000)),
             "{seen:?}"
         );
-        assert_eq!(seen.len(), 1 + 1 + 3);
+        assert_eq!(seen.len(), 2 + 1 + 3);
     }
 
     #[tokio::test]

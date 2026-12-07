@@ -1,19 +1,22 @@
 //! The records the SDK keeps in a [`Store`]: what is costly to make again.
 //!
-//! | Key                      | Holds                                   | Secret |
-//! |--------------------------|-----------------------------------------|--------|
-//! | `identity/<wallet>`      | the wallet's identity secret            | yes    |
-//! | `sign-in/<cp>/<wallet>`  | the wallet's sign-in to a Control Plane | yes    |
+//! | Key                                        | Holds                                      | Secret |
+//! |--------------------------------------------|--------------------------------------------|--------|
+//! | `identity/<wallet>`                        | the wallet's identity secret               | yes    |
+//! | `sign-in/<cp>/<wallet>`                    | the wallet's sign-in to a Control Plane    | yes    |
+//! | `wallet-key/<chain>/<wallet>/<orbit>/<slot>` | a device key and its wallet delegation   | yes    |
 //!
-//! An identity takes a wallet signature to derive, and a sign-in another;
-//! keeping them saves the user a prompt on every start.
+//! An identity takes a wallet signature to derive, a sign-in another, and a
+//! wallet delegation a third; keeping them saves the user a prompt on every
+//! start.
 
 use serde::{Deserialize, Serialize};
 
 use super::auth::WalletAuth;
 use super::store::{Key, Store, StoreError};
 use super::wallet::WalletSignature;
-use crate::id::{Address, StarId, UnixTime};
+use crate::id::{Address, Epoch, StarId, UnixTime};
+use crate::journal::RightKey;
 use crate::zk::Identity;
 
 /// The [`Store`] seen as the SDK's records.
@@ -26,6 +29,24 @@ struct StoredSignIn {
     wallet: String,
     nonce: String,
     issued_at: i64,
+    #[serde(with = "hex_bytes")]
+    signature: Vec<u8>,
+}
+
+/// A device key for a wallet slot, and the owner's delegation of the slot
+/// to it.
+pub(crate) struct KeptDelegation {
+    pub(crate) key: RightKey,
+    pub(crate) not_after: Epoch,
+    pub(crate) signature: [u8; 65],
+}
+
+/// A delegation as stored.
+#[derive(Serialize, Deserialize)]
+struct StoredDelegation {
+    #[serde(with = "hex_bytes")]
+    secret: Vec<u8>,
+    not_after: u64,
     #[serde(with = "hex_bytes")]
     signature: Vec<u8>,
 }
@@ -89,6 +110,46 @@ impl<S: Store> Records<'_, S> {
             .await
     }
 
+    /// The device key and delegation kept for slot `slot` of the wallet's
+    /// Orbit `token` on chain `chain`.
+    pub(crate) async fn wallet_key(
+        &self,
+        chain: u64,
+        wallet: Address,
+        token: u64,
+        slot: u32,
+    ) -> Result<Option<KeptDelegation>, StoreError> {
+        let key = wallet_key_key(chain, wallet, token, slot);
+        let Some(stored) = self.json::<StoredDelegation>(&key).await? else {
+            return Ok(None);
+        };
+        let corrupt = || StoreError::Corrupt(key.to_string());
+        let secret: zeroize::Zeroizing<[u8; 32]> =
+            zeroize::Zeroizing::new(stored.secret.as_slice().try_into().map_err(|_| corrupt())?);
+        Ok(Some(KeptDelegation {
+            key: RightKey::from_secret_bytes(&secret).map_err(|_| corrupt())?,
+            not_after: Epoch(stored.not_after),
+            signature: stored.signature.try_into().map_err(|_| corrupt())?,
+        }))
+    }
+
+    pub(crate) async fn keep_wallet_key(
+        &self,
+        chain: u64,
+        wallet: Address,
+        token: u64,
+        slot: u32,
+        kept: &KeptDelegation,
+    ) -> Result<(), StoreError> {
+        let stored = StoredDelegation {
+            secret: kept.key.secret_bytes().to_vec(),
+            not_after: kept.not_after.0,
+            signature: kept.signature.to_vec(),
+        };
+        self.put_json(&wallet_key_key(chain, wallet, token, slot), &stored)
+            .await
+    }
+
     async fn json<T: for<'de> Deserialize<'de>>(&self, key: &Key) -> Result<Option<T>, StoreError> {
         match self.0.get(key).await? {
             Some(bytes) => serde_json::from_slice(&bytes)
@@ -106,6 +167,13 @@ impl<S: Store> Records<'_, S> {
 
 fn sign_in_key(cp: StarId, wallet: Address) -> Key {
     Key::secret(format!("sign-in/{}/{}", cp.0, hex_address(wallet)))
+}
+
+fn wallet_key_key(chain: u64, wallet: Address, token: u64, slot: u32) -> Key {
+    Key::secret(format!(
+        "wallet-key/{chain}/{}/{token}/{slot}",
+        hex_address(wallet)
+    ))
 }
 
 /// An address as a key segment: lowercase hex, no prefix.
@@ -165,5 +233,37 @@ mod tests {
                 .expect("reads"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn keeps_a_wallet_delegation() {
+        let store = MemoryStore::new();
+        let records = Records(&store);
+        let wallet = Address([7; 20]);
+        let kept = KeptDelegation {
+            key: RightKey::generate(),
+            not_after: Epoch(40),
+            signature: [9; 65],
+        };
+        records
+            .keep_wallet_key(421_614, wallet, 3, 1, &kept)
+            .await
+            .expect("keeps");
+        let back = records
+            .wallet_key(421_614, wallet, 3, 1)
+            .await
+            .expect("reads")
+            .expect("kept");
+        assert_eq!(back.key.public_key(), kept.key.public_key());
+        assert_eq!((back.not_after, back.signature), (Epoch(40), [9; 65]));
+        for (chain, slot) in [(1, 1), (421_614, 2)] {
+            assert!(
+                records
+                    .wallet_key(chain, wallet, 3, slot)
+                    .await
+                    .expect("reads")
+                    .is_none()
+            );
+        }
     }
 }

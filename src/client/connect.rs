@@ -4,8 +4,8 @@
 //! store — and runs the protocol's steps in the order they must happen:
 //! identity before proof, the day's right before the session it opens.
 //! [`Singula::connect`] ends with a running [`Connection`]: tunnel settings
-//! to hand to the engine, and a task that keeps the session — by pings on a
-//! right, by reports and renewals for a wallet — until it is closed.
+//! to hand to the engine, and a task that keeps the session by pings on the
+//! day's right until it is closed.
 //!
 //! Everything here is built from the calls in [`ControlPlaneClient`] and
 //! [`Chain`]; use those directly where this does not fit.
@@ -16,12 +16,12 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 
-use super::connection::{Connection, Keeper, Opened, Timing, TrafficMeter};
+use super::connection::{Connection, Timing, TrafficMeter};
 use super::governance::{GovernanceAction, Participant};
 use super::pinger::{self, OnRight};
 use super::records::Records;
 use super::relay::{Activated, MAX_SLOTS, Minted};
-use super::rights::{JournalState, SlotLease};
+use super::rights::{JournalState, Slot, SlotLease};
 use super::session::{NotOpened, SessionRequest};
 use super::store::Store;
 use super::time::{SystemTime, TimeSource};
@@ -69,12 +69,51 @@ impl<R, S> Clone for Singula<R, S> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Access {
-    /// By the day's right of one of the subscription's slots. The Control
-    /// Plane learns that some paid slot connected today, and nothing else.
+    /// By the day's right of one of the subscription's slots, proved
+    /// anonymously. The network learns that some paid slot connected today,
+    /// and nothing else.
     #[default]
     Anonymous,
-    /// By the wallet's sign-in. The Control Plane knows whose session it is.
+    /// By a right the Orbit's owner delegates, for the slots of its Orbits
+    /// that joined the set with no commitment. The wallet signs once per
+    /// slot for a key on this device; no proof is made.
+    ///
+    /// Not private: a wallet right names its Orbit and slot, and the
+    /// journal's published segments show every node and Control Plane the
+    /// Orbit used, and for how long. Use it where that is acceptable — an
+    /// operator's own devices, a service account — and anonymous access
+    /// everywhere else.
     Wallet,
+}
+
+/// Control Planes to open a session at, the fastest first.
+struct Candidates(JoinSet<Option<ControlPlaneClient>>);
+
+impl Candidates {
+    /// Just `cp`.
+    fn one(cp: ControlPlaneClient) -> Self {
+        let mut set = JoinSet::new();
+        set.spawn(async move { Some(cp) });
+        Self(set)
+    }
+
+    /// The next healthy one to answer.
+    async fn next(&mut self) -> Option<ControlPlaneClient> {
+        while let Some(probe) = self.0.join_next().await {
+            if let Ok(Some(cp)) = probe {
+                return Some(cp);
+            }
+        }
+        None
+    }
+}
+
+/// One Control Plane tried by [`Singula::connect`].
+struct Attempt<'a, W> {
+    wallet: &'a W,
+    cp: &'a ControlPlaneClient,
+    options: &'a ConnectOptions,
+    window: Epoch,
 }
 
 /// What [`Singula::connect`] should open.
@@ -83,6 +122,7 @@ pub enum Access {
 pub struct ConnectOptions {
     access: Access,
     control_plane: Option<StarId>,
+    avoid: HashSet<StarId>,
     node: Option<StarId>,
     country: Option<Country>,
     cover: Option<String>,
@@ -105,6 +145,15 @@ impl ConnectOptions {
     /// Use this Control Plane rather than choosing one.
     pub fn control_plane(mut self, cp: StarId) -> Self {
         self.control_plane = Some(cp);
+        self
+    }
+
+    /// Choose any Control Plane but this one: the one a connection ended
+    /// [`Unacknowledged`](super::EndReason::Unacknowledged) by. Has no
+    /// effect on a Control Plane named by
+    /// [`control_plane`](Self::control_plane).
+    pub fn avoid(mut self, cp: StarId) -> Self {
+        self.avoid.insert(cp);
         self
     }
 
@@ -133,7 +182,7 @@ impl ConnectOptions {
         self
     }
 
-    /// Ping, report and renew on another schedule than the default.
+    /// Ping on another schedule than the default.
     pub fn timing(mut self, timing: Timing) -> Self {
         self.timing = timing;
         self
@@ -236,20 +285,27 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
     ///
     /// Returns [`ClientError::NoControlPlane`] if none answers in time.
     pub async fn choose_control_plane(&self) -> Result<ControlPlaneClient, ClientError> {
+        self.probe(&HashSet::new())
+            .await?
+            .next()
+            .await
+            .ok_or(ClientError::NoControlPlane)
+    }
+
+    /// Asks every Control Plane but those in `avoid` whether it is healthy;
+    /// the healthy ones come out of the result in the order they answer.
+    async fn probe(&self, avoid: &HashSet<StarId>) -> Result<Candidates, ClientError> {
         let mut probes = JoinSet::new();
         for cp in self.control_planes().await? {
+            if avoid.contains(&cp.star()) {
+                continue;
+            }
             probes.spawn(async move {
                 let answer = tokio::time::timeout(HEALTH_TIMEOUT, cp.health()).await;
                 matches!(answer, Ok(Ok(h)) if h.healthy).then_some(cp)
             });
         }
-        // The first healthy answer is the fastest one.
-        while let Some(probe) = probes.join_next().await {
-            if let Ok(Some(cp)) = probe {
-                return Ok(cp);
-            }
-        }
-        Err(ClientError::NoControlPlane)
+        Ok(Candidates(probes))
     }
 
     /// Every Control Plane: those pinned to an address of the application's
@@ -463,14 +519,21 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
             .await
     }
 
-    /// Opens a session and keeps it until the returned [`Connection`] is
-    /// closed: by pings on the day's right, with the traffic `meter` counts,
-    /// or — for a wallet's session — by reports and renewals.
+    /// Opens a session and keeps it by pings on the day's right, with the
+    /// traffic `meter` counts, until the returned [`Connection`] is closed.
+    ///
+    /// The Control Plane is the one asked for, or else the healthy ones in
+    /// the order they answer, past those to
+    /// [`avoid`](ConnectOptions::avoid): one not admitting new sessions now
+    /// passes the request to the next.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::NotRegistered`] if anonymous access is asked
     /// for and none of the wallet's slots is a member for the whole day,
+    /// [`ClientError::NoWalletSlot`] if wallet access is asked for and none
+    /// of the wallet's Orbits has a slot without a commitment,
+    /// [`ClientError::NotAdmitting`] if no Control Plane admits,
     /// [`ClientError::NodeAnswer`] if the node's answer does not check out,
     /// and any error of the steps along the way.
     pub async fn connect<W: Wallet, M: TrafficMeter>(
@@ -479,103 +542,103 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         options: ConnectOptions,
         meter: M,
     ) -> Result<Connection, ClientError> {
-        let cp = match options.control_plane {
-            Some(star) => self.control_plane(star).await?,
-            None => self.choose_control_plane().await?,
-        };
-        match options.access {
-            Access::Wallet => self.connect_wallet(wallet, cp, &options, meter).await,
-            Access::Anonymous => self.connect_on_right(wallet, cp, &options, meter).await,
-        }
-    }
-
-    /// A wallet's session, kept by reports and renewals.
-    async fn connect_wallet<W: Wallet, M: TrafficMeter>(
-        &self,
-        wallet: &W,
-        cp: ControlPlaneClient,
-        options: &ConnectOptions,
-        meter: M,
-    ) -> Result<Connection, ClientError> {
-        let auth = self.sign_in(wallet, cp.star()).await?;
-        let request = options.shape(SessionRequest::wallet(auth.clone()));
-        let session = cp
-            .open(&self.inner.chain, request)
-            .await
-            .map_err(not_opened)?;
-        let tunnel = TunnelSettings::decode(session.credentials())?;
-        let reporter = if session.report_to() == cp.star() {
-            cp.clone()
-        } else {
-            self.control_plane(session.report_to()).await?
-        };
-        let opened = Opened {
-            session,
-            tunnel,
-            admitting: cp,
-            reporter,
-            auth,
-        };
-        Ok(Keeper::start(self.clone(), opened, meter, options.timing))
-    }
-
-    /// A session on the day's right of one of the wallet's slots, kept by
-    /// pings. Slots another device was found on today are tried last.
-    async fn connect_on_right<W: Wallet, M: TrafficMeter>(
-        &self,
-        wallet: &W,
-        cp: ControlPlaneClient,
-        options: &ConnectOptions,
-        meter: M,
-    ) -> Result<Connection, ClientError> {
-        let identities = self.identities(wallet).await?;
         let window = self
             .window_at(self.now(), Duration::ZERO)
             .ok_or(ClientError::Mismatch("the protocol has not started"))?;
-        let mut tried = HashSet::new();
-        loop {
-            // Given back when dropped: by an error here, or a cancelled call.
-            let (lease, identity) = self.take_slot(&identities, window, &tried).await?;
-            tried.insert(lease.slot());
-            match self
-                .open_on_slot(&cp, options, lease, &identity, window)
-                .await
-            {
+        let (slots, exhausted): (Vec<Slot>, fn() -> ClientError) = match options.access {
+            Access::Anonymous => (
+                self.identities(wallet)
+                    .await?
+                    .iter()
+                    .map(|(slot, identity)| Slot::Anon {
+                        slot: *slot,
+                        identity: Arc::clone(identity),
+                    })
+                    .collect(),
+                || ClientError::NotRegistered,
+            ),
+            Access::Wallet => (self.wallet_slots(wallet, window).await?, || {
+                ClientError::NoWalletSlot
+            }),
+        };
+        let mut candidates = match options.control_plane {
+            Some(star) => Candidates::one(self.control_plane(star).await?),
+            None => self.probe(&options.avoid).await?,
+        };
+        let mut not_admitting = false;
+        while let Some(cp) = candidates.next().await {
+            let attempt = Attempt {
+                wallet,
+                cp: &cp,
+                options: &options,
+                window,
+            };
+            match self.open_on_a_slot(&attempt, &slots, exhausted).await {
                 Ok(opened) => {
                     return Ok(pinger::start(self.clone(), opened, meter, options.timing));
                 }
+                Err(ClientError::NotAdmitting) => not_admitting = true,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(if not_admitting {
+            ClientError::NotAdmitting
+        } else {
+            ClientError::NoControlPlane
+        })
+    }
+
+    /// Opens a session at `attempt`'s Control Plane on one of `slots`.
+    /// Slots another device was found on today are tried last; a slot that
+    /// has no right for the day passes to the next.
+    async fn open_on_a_slot<W: Wallet>(
+        &self,
+        attempt: &Attempt<'_, W>,
+        slots: &[Slot],
+        exhausted: fn() -> ClientError,
+    ) -> Result<OnRight, ClientError> {
+        let mut tried = HashSet::new();
+        loop {
+            // Given back when dropped: by an error here, or a cancelled call.
+            let (lease, slot) = self
+                .take_slot(slots, attempt.window, &tried, exhausted)
+                .await?;
+            tried.insert(lease.slot());
+            match self.open_on_slot(attempt, lease, slot).await {
+                Ok(opened) => return Ok(opened),
                 // Its Orbit ends during the day: another slot may not.
-                Err(ClientError::NotRegistered) => {}
+                Err(ClientError::NotRegistered | ClientError::NoWalletSlot) => {}
                 Err(e) => return Err(e),
             }
         }
     }
 
-    /// Opens a session at `cp` on the right of the slot `lease` holds, for
-    /// `window`. The session keeps the lease while it lives.
-    async fn open_on_slot(
+    /// Opens a session at `attempt`'s Control Plane on the right of `slot`,
+    /// which `lease` holds. The session keeps the lease while it lives.
+    async fn open_on_slot<W: Wallet>(
         &self,
-        cp: &ControlPlaneClient,
-        options: &ConnectOptions,
+        attempt: &Attempt<'_, W>,
         lease: SlotLease,
-        identity: &Arc<Identity>,
-        window: Epoch,
+        slot: Slot,
     ) -> Result<OnRight, ClientError> {
-        let day = self.day_right(identity, lease.slot(), window).await?;
-        let params = self.inner.chain.journal_params();
+        self.wallet_key(attempt.wallet, &slot, attempt.window)
+            .await?;
+        let day = self.day_right(&slot, attempt.window).await?;
+        let params = self.inner.chain.journal_params()?;
         let request = SessionRequest::on_right(day.right.clone(), Arc::clone(&day.key), params);
-        let session = cp
-            .open(&self.inner.chain, options.shape(request))
+        let session = attempt
+            .cp
+            .open(&self.inner.chain, attempt.options.shape(request))
             .await
             .map_err(not_opened)?;
         let tunnel = TunnelSettings::decode(session.credentials())?;
         Ok(OnRight {
             session,
             tunnel,
-            admitting: cp.clone(),
-            identity: Arc::clone(identity),
+            admitting: attempt.cp.clone(),
+            slot,
             lease,
-            window,
+            window: attempt.window,
             day,
         })
     }

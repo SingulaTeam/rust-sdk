@@ -1,18 +1,15 @@
-//! Opening, reporting on and renewing sessions.
+//! Opening and ending sessions on a right.
 
-use super::auth::WalletAuth;
 use std::sync::Arc;
 
 use super::call::{Conversation, Step, Turn, dialogue, exchange, request_id};
 use super::proto::client::client_message::Message as Outbound;
 use super::proto::client::control_plane_message::Message as Inbound;
-use super::proto::client::{
-    self as wire, ListNodesRequest, RenewSessionRequest, SessionEnd, TrafficCheckpoint,
-};
+use super::proto::client::{self as wire, SessionEnd};
 use super::{ClientError, ControlPlaneClient, Country};
 use crate::chain::{Chain, Role, Rpc};
-use crate::digest::{Checkpoint, Ending, Renewal};
-use crate::id::{Address, RequestId, SessionId, StarId, UnixTime};
+use crate::digest::Ending;
+use crate::id::{RequestId, SessionId, StarId, UnixTime};
 use crate::journal::{JournalParams, Right, RightKey};
 use crate::session::{Credentials, SealedCredentials, SessionKeypair};
 use crate::signing::CheckpointKey;
@@ -26,9 +23,9 @@ const END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// # use std::sync::Arc;
 /// # use singula::client::SessionRequest;
 /// # use singula::journal::{JournalParams, Right, RightKey};
-/// # use singula::StarId;
+/// # use singula::{Address, StarId};
 /// # fn f(right: Right, key: Arc<RightKey>) -> Result<(), Box<dyn std::error::Error>> {
-/// let request = SessionRequest::on_right(right, key, JournalParams::new(421_614))
+/// let request = SessionRequest::on_right(right, key, JournalParams::new(421_614, Address([1; 20]), Address([2; 20])))
 ///     .node(StarId(12))
 ///     .country("DE".parse()?);
 /// # let _ = request;
@@ -38,51 +35,28 @@ const END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct SessionRequest {
-    admission: Admission,
+    right: Box<Right>,
+    key: Arc<RightKey>,
+    params: JournalParams,
     node: Option<StarId>,
     country: Option<Country>,
     cover: Option<String>,
     exit_leg: bool,
 }
 
-/// How a session is admitted.
-#[derive(Debug, Clone)]
-enum Admission {
-    /// By the wallet's sign-in: the Control Plane knows which wallet.
-    Wallet(WalletAuth),
-    /// By the day's right of one of the subscriber's slots, and a signature
-    /// by its key over the Control Plane's challenge.
-    Right {
-        right: Box<Right>,
-        key: Arc<RightKey>,
-        params: JournalParams,
-    },
-}
-
 impl SessionRequest {
-    /// A session admitted by a wallet's sign-in. The Control Plane checks
-    /// the wallet's subscription on chain, and knows whose session it is.
-    pub fn wallet(auth: WalletAuth) -> Self {
-        Self::with(Admission::Wallet(auth))
-    }
-
     /// A session on the day's `right` of one of the subscriber's slots,
-    /// whose `key` signs the Control Plane's challenge. The Control Plane
-    /// learns that some paid slot connected today, and nothing else.
+    /// whose `key` signs the Control Plane's challenge.
     ///
-    /// The session is then kept by pings
-    /// ([`ControlPlaneClient::ping`]), not reports and renewals.
+    /// On an anonymous right the Control Plane learns that some paid slot
+    /// connected today, and nothing else. A wallet right names its Orbit.
+    /// Either way the session is then kept by pings
+    /// ([`ControlPlaneClient::ping`]).
     pub fn on_right(right: Right, key: Arc<RightKey>, params: JournalParams) -> Self {
-        Self::with(Admission::Right {
+        Self {
             right: Box::new(right),
             key,
             params,
-        })
-    }
-
-    fn with(admission: Admission) -> Self {
-        Self {
-            admission,
             node: None,
             country: None,
             cover: None,
@@ -144,20 +118,16 @@ pub struct Traffic {
 
 /// An open session.
 ///
-/// Holds the session's checkpoint key, which proves the session is the
-/// holder's wherever it reports or renews from; it is wiped on drop.
+/// Holds the session's own key, which signs its end over any stream; it is
+/// wiped on drop.
 #[derive(Debug)]
 pub struct Session {
     id: SessionId,
     node: StarId,
     admitted_by: StarId,
-    report_to: StarId,
-    wallet: Option<Address>,
-    expires_at: UnixTime,
     egress: Egress,
     credentials: Credentials,
     key: CheckpointKey,
-    nonce: Vec<u8>,
 }
 
 impl Session {
@@ -173,29 +143,11 @@ impl Session {
         self.node
     }
 
-    /// The Control Plane that admitted it, and that renews it.
+    /// The Control Plane that admitted it: the one its pings name, and
+    /// the only one that acknowledges them.
     #[must_use]
     pub fn admitted_by(&self) -> StarId {
         self.admitted_by
-    }
-
-    /// The Control Plane its reports must go to: the one that holds its node,
-    /// which may be another operator's.
-    #[must_use]
-    pub fn report_to(&self) -> StarId {
-        self.report_to
-    }
-
-    /// The wallet it was opened by, or `None` for an anonymous session.
-    #[must_use]
-    pub fn wallet(&self) -> Option<Address> {
-        self.wallet
-    }
-
-    /// When it ends unless renewed.
-    #[must_use]
-    pub fn expires_at(&self) -> UnixTime {
-        self.expires_at
     }
 
     /// How its node reaches the internet.
@@ -262,10 +214,6 @@ impl ControlPlaneClient {
         chain: &Chain<R>,
         request: SessionRequest,
     ) -> Result<Session, NotOpened> {
-        let auth = match &request.admission {
-            Admission::Wallet(auth) => Some(auth),
-            Admission::Right { .. } => None,
-        };
         let keypair = SessionKeypair::generate();
         let key = CheckpointKey::generate();
         let id = request_id();
@@ -276,13 +224,11 @@ impl ControlPlaneClient {
             region_hint: request.cover.clone().unwrap_or_default(),
             checkpoint_public_key: key.public_key().to_vec(),
             chained: request.exit_leg,
-            access: None,
-            permission: None,
             node_star_id: request.node.map_or(0, |n| n.0),
             ledger,
         };
         let answer = self
-            .ask(&request.admission, &session_request, &keypair, &id, auth)
+            .ask(&request, &session_request, &keypair, &id)
             .await
             .map_err(NotOpened::refused)?;
 
@@ -307,12 +253,6 @@ impl ControlPlaneClient {
             id: session,
             node,
             admitted_by: self.star,
-            report_to: match answer.report_to_star_id {
-                0 => self.star,
-                other => StarId(other),
-            },
-            wallet: auth.map(WalletAuth::wallet),
-            expires_at: UnixTime(answer.expires_at),
             egress: match wire::EgressMode::try_from(answer.egress_mode) {
                 Ok(wire::EgressMode::Direct) => Egress::Direct,
                 Ok(wire::EgressMode::Warp) => Egress::Warp,
@@ -321,37 +261,22 @@ impl ControlPlaneClient {
             },
             credentials,
             key,
-            nonce: answer.challenge_nonce,
         })
     }
 
-    /// Sends the session request and waits for the node's sealed answer: in
-    /// one turn, or — on a right — in two on one stream, the challenge and
-    /// then the request it is signed into.
+    /// Sends the session request and waits for the node's sealed answer:
+    /// in two turns on one stream, the challenge and then the request it is
+    /// signed into.
     async fn ask(
         &self,
-        admission: &Admission,
+        request: &SessionRequest,
         session_request: &(dyn Fn(Option<wire::LedgerAccess>) -> wire::SessionRequest + Sync),
         keypair: &SessionKeypair,
         id: &RequestId,
-        auth: Option<&WalletAuth>,
     ) -> Result<wire::SessionCredentials, ClientError> {
         let credentials = |m: &Inbound| match m {
             Inbound::SessionCredentials(c) if c.request_id == id.as_str() => Some(c.clone()),
             _ => None,
-        };
-        let Admission::Right { right, key, params } = admission else {
-            let request = Outbound::SessionRequest(session_request(None));
-            return exchange(
-                self,
-                Conversation {
-                    auth,
-                    request: Some(id),
-                    messages: vec![request],
-                },
-                |m| credentials(&m).map_or(Step::Skip, |c| Step::Done(Ok(c))),
-            )
-            .await;
         };
         let opening = Outbound::LedgerChallenge(wire::LedgerChallengeRequest {
             request_id: id.to_string(),
@@ -373,7 +298,8 @@ impl ControlPlaneClient {
                 if c.request_id != id.as_str() {
                     return Turn::Skip;
                 }
-                match self.sign_challenge(right, key, *params, &c, keypair) {
+                match self.sign_challenge(&request.right, &request.key, request.params, &c, keypair)
+                {
                     Ok(ledger) => Turn::Send(Box::new(Outbound::SessionRequest(session_request(
                         Some(ledger),
                     )))),
@@ -410,127 +336,13 @@ impl ControlPlaneClient {
             signature: signature.to_vec(),
         })
     }
-
-    /// Reports the traffic `session` has carried so far.
-    ///
-    /// Must be sent to the Control Plane [`Session::report_to`] names, which
-    /// answers with the nonce the next report must carry; the session keeps
-    /// it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Mismatch`] if this is not the session's
-    /// reporting Control Plane, and any error of the call.
-    pub async fn report(&self, session: &mut Session, traffic: Traffic) -> Result<(), ClientError> {
-        if session.report_to != self.star {
-            return Err(ClientError::Mismatch(
-                "reports for this session go to another Control Plane",
-            ));
-        }
-        let timestamp = UnixTime::now();
-        let digest = Checkpoint {
-            session: &session.id,
-            bytes_up: traffic.up,
-            bytes_down: traffic.down,
-            timestamp,
-            nonce: &session.nonce,
-        }
-        .digest();
-        let too_large = || ClientError::Mismatch("more traffic than the wire format can carry");
-        let message = Outbound::TrafficCheckpoint(TrafficCheckpoint {
-            session_uuid: session.id.to_string(),
-            bytes_uploaded: i64::try_from(traffic.up).map_err(|_| too_large())?,
-            bytes_downloaded: i64::try_from(traffic.down).map_err(|_| too_large())?,
-            timestamp: timestamp.0,
-            signature: session.key.sign(&digest).to_bytes().to_vec(),
-            nonce: session.nonce.clone(),
-        });
-        // Wait for the next nonce rather than fire and forget: a report sent
-        // with a stale one is dropped as a possible replay.
-        let id = session.id.clone();
-        let next = exchange(
-            self,
-            Conversation {
-                auth: None,
-                request: None,
-                messages: vec![message],
-            },
-            |m| match m {
-                Inbound::NonceUpdate(n) if n.session_uuid == id.as_str() => {
-                    Step::Done(Ok(n.next_nonce))
-                }
-                _ => Step::Skip,
-            },
-        )
-        .await?;
-        if next.is_empty() {
-            return Err(ClientError::Malformed("an empty nonce"));
-        }
-        session.nonce = next;
-        Ok(())
-    }
-
-    /// Extends a wallet's `session` before it expires, by the session's
-    /// signature. A session on a right needs no renewal: its pings keep it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Mismatch`] if this is not the session's
-    /// admitting Control Plane, [`ClientError::Refused`] if renewal is
-    /// declined, and any error of the call.
-    pub async fn renew(&self, session: &mut Session) -> Result<(), ClientError> {
-        if session.admitted_by != self.star {
-            return Err(ClientError::Mismatch(
-                "this session was admitted by another Control Plane",
-            ));
-        }
-        let id = request_id();
-        let timestamp = UnixTime::now();
-        let digest = Renewal {
-            session: &session.id,
-            request: &id,
-            timestamp,
-        }
-        .digest();
-        let message = Outbound::RenewSession(RenewSessionRequest {
-            request_id: id.to_string(),
-            session_uuid: session.id.to_string(),
-            permission: None,
-            signature: session.key.sign(&digest).to_bytes().to_vec(),
-            timestamp: timestamp.0,
-        });
-        let expires_at = exchange(
-            self,
-            Conversation {
-                auth: None,
-                request: Some(&id),
-                messages: vec![message],
-            },
-            |m| match m {
-                Inbound::RenewSessionResult(r) if r.request_id == id.as_str() => {
-                    Step::Done(if r.success {
-                        Ok(UnixTime(r.expires_at))
-                    } else {
-                        Err(ClientError::Refused {
-                            code: 0,
-                            message: r.error_message,
-                        })
-                    })
-                }
-                _ => Step::Skip,
-            },
-        )
-        .await?;
-        session.expires_at = expires_at;
-        Ok(())
-    }
 }
 
 impl ControlPlaneClient {
-    /// Ends an anonymous session now, signed by the session's own key,
-    /// rather than leaving it to time out.
+    /// Ends a session now, signed by the session's own key, rather than
+    /// leaving it to time out.
     ///
-    /// An anonymous session has no wallet to vouch for its end; its key is
+    /// A session on a right has no wallet to vouch for its end; its key is
     /// what ties a call to it, over any stream.
     ///
     /// # Errors
@@ -538,11 +350,7 @@ impl ControlPlaneClient {
     /// Returns [`ClientError::Mismatch`] if the session was admitted by
     /// another Control Plane, [`ClientError::Refused`] if this one does not
     /// end it, and any error of the call.
-    pub async fn end_anonymous_session(
-        &self,
-        session: Session,
-        traffic: Traffic,
-    ) -> Result<(), ClientError> {
+    pub async fn end_session(&self, session: Session, traffic: Traffic) -> Result<(), ClientError> {
         if session.admitted_by != self.star {
             return Err(ClientError::Mismatch(
                 "this session was admitted by another Control Plane",
@@ -595,56 +403,6 @@ impl ControlPlaneClient {
                         })
                     })
                 }
-                _ => Step::Skip,
-            },
-        )
-        .await
-    }
-
-    /// Ends a wallet's session now, with its final traffic, rather than
-    /// letting it expire.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Mismatch`] if the session is not `auth`'s
-    /// wallet's or was admitted elsewhere, and any error of the call.
-    pub async fn end_session(
-        &self,
-        auth: &WalletAuth,
-        session: Session,
-        traffic: Traffic,
-    ) -> Result<(), ClientError> {
-        if session.wallet != Some(auth.wallet()) {
-            return Err(ClientError::Mismatch("the session is not this wallet's"));
-        }
-        if session.admitted_by != self.star {
-            return Err(ClientError::Mismatch(
-                "this session was admitted by another Control Plane",
-            ));
-        }
-        let too_large = || ClientError::Mismatch("more traffic than the wire format can carry");
-        let end = Outbound::SessionEnd(SessionEnd {
-            session_uuid: session.id.to_string(),
-            final_bytes_uploaded: i64::try_from(traffic.up).map_err(|_| too_large())?,
-            final_bytes_downloaded: i64::try_from(traffic.down).map_err(|_| too_large())?,
-            ..SessionEnd::default()
-        });
-        // The end has no answer of its own. A Control Plane handles a
-        // stream's messages in order, so the answer to a request sent after
-        // it means the end was handled.
-        let id = request_id();
-        let barrier = Outbound::ListNodes(ListNodesRequest {
-            request_id: id.to_string(),
-        });
-        exchange(
-            self,
-            Conversation {
-                auth: Some(auth),
-                request: Some(&id),
-                messages: vec![end, barrier],
-            },
-            |m| match m {
-                Inbound::ListNodesResult(r) if r.request_id == id.as_str() => Step::Done(Ok(())),
                 _ => Step::Skip,
             },
         )
