@@ -3,7 +3,7 @@
 pub struct ClientMessage {
     #[prost(
         oneof = "client_message::Message",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21"
     )]
     pub message: ::core::option::Option<client_message::Message>,
 }
@@ -33,10 +33,6 @@ pub mod client_message {
         RegisterCommitment(super::RegisterCommitmentRequest),
         #[prost(message, tag = "12")]
         RenewSession(super::RenewSessionRequest),
-        #[prost(message, tag = "13")]
-        TakePacket(super::TakePacketRequest),
-        #[prost(message, tag = "14")]
-        GetIssuerKey(super::GetIssuerKeyRequest),
         #[prost(message, tag = "15")]
         ListNodes(super::ListNodesRequest),
         #[prost(message, tag = "16")]
@@ -109,9 +105,9 @@ pub struct SessionRequest {
     /// "RU"|"CN"|"IR"|"default" — request a specific cover preset
     #[prost(string, tag = "4")]
     pub region_hint: ::prost::alloc::string::String,
-    /// Ed25519 public key that signs this session's TrafficCheckpoints in place
-    /// of the wallet's secp256k1 key. Required when `access` is set, ignored
-    /// otherwise. Must be freshly generated per session.
+    /// Ed25519 public key that signs this session's TrafficCheckpoints, and its
+    /// signed SessionEnd and RenewSessionRequest. Must be freshly generated per
+    /// session.
     #[prost(bytes = "vec", tag = "7")]
     pub checkpoint_public_key: ::prost::alloc::vec::Vec<u8>,
     /// Set when the client reaches this node through another proxy rather than
@@ -126,24 +122,6 @@ pub struct SessionRequest {
     /// Vision.
     #[prost(bool, tag = "8")]
     pub chained: bool,
-    /// Zero-knowledge proof of subscription, used instead of a wallet signature.
-    /// When set, the request is valid without a prior ClientAuth on the stream:
-    /// the proof is the credential. There is no issuance step — the client builds
-    /// the proof itself.
-    #[prost(message, optional, tag = "9")]
-    pub access: ::core::option::Option<AccessProof>,
-    /// One of the subscription's permissions for this window.
-    ///
-    /// The proof and the permission answer different questions and neither
-    /// replaces the other. The proof says the holder is still a subscriber right
-    /// now — a commitment removed when a subscription lapsed cannot produce one.
-    /// The permission says how many sessions that subscription may hold, and it
-    /// says so across the whole federation, because it was signed blind and is
-    /// spent from one shared set.
-    ///
-    /// Required on the anonymous path; a request without one is refused.
-    #[prost(message, optional, tag = "10")]
-    pub permission: ::core::option::Option<Permission>,
     /// Serve this exact node, named by its on-chain Star id.
     ///
     /// Zero leaves the choice to the Control Plane, which is the ordinary case.
@@ -159,121 +137,42 @@ pub struct SessionRequest {
     /// picked every node could steer its clients onto nodes it works with.
     #[prost(uint64, tag = "11")]
     pub node_star_id: u64,
-    /// A session opened on a right of the shared journal (internal/ledger)
-    /// instead of `access` and `permission`. The right is the day's slot; the
-    /// signature proves the sender holds its key. Set, the stream needs no other
-    /// credential, and checkpoints are LedgerPing rather than TrafficCheckpoint.
+    /// A session opened on a right (internal/settlement) instead of a wallet
+    /// sign-in. The right is the day's slot; the signature proves the sender
+    /// holds its key. Set, the stream needs no other credential, and checkpoints
+    /// are LedgerPing rather than TrafficCheckpoint.
     #[prost(message, optional, tag = "12")]
     pub ledger: ::core::option::Option<LedgerAccess>,
 }
 /// LedgerAccess opens a session on a right.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LedgerAccess {
-    /// The right, in the journal's canonical encoding: a Semaphore proof that a
-    /// paid slot delegated the day to a P-256 key.
+    /// The right, as a segment record (internal/settlement): an anonymous
+    /// right — a Semaphore proof, at a position of the chain's history, that a
+    /// paid slot delegated the day to a P-256 key — or a wallet right, the
+    /// Orbit owner's signature delegating a slot without a commitment.
     #[prost(bytes = "vec", tag = "1")]
     pub right: ::prost::alloc::vec::Vec<u8>,
     /// The challenge from LedgerChallenge on this stream; single use, short-lived.
     #[prost(bytes = "vec", tag = "2")]
     pub challenge: ::prost::alloc::vec::Vec<u8>,
-    /// 64 bytes r ‖ s: P-256 by the right's key over ledger.OpenDigest —
+    /// 64 bytes r ‖ s: P-256 by the right's key over ledgerd.OpenDigest —
     /// SHA-256("singula-open-v1" ‖ chainId ‖ domain ‖ challenge ‖ cp_star_id ‖
-    /// session_public_key). Binds the session to this CP and to the key the
-    /// credentials are sealed to.
+    /// session_public_key), domain the settlement contract's. Binds the session
+    /// to this CP and to the key the credentials are sealed to.
     #[prost(bytes = "vec", tag = "3")]
-    pub signature: ::prost::alloc::vec::Vec<u8>,
-}
-/// Permission is one blind-signed entitlement, for one window.
-///
-/// Carries the prepared message rather than the secret behind it: the randomized
-/// RFC 9474 variant signs the prepared form, so that is what a verifier checks
-/// and what identifies the permission in the spent set.
-///
-/// The issuer and window are named because the signing key is registered per
-/// (issuer, window) — which is what pins a permission to its window, since the
-/// issuer signs blind and cannot police what is inside.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct Permission {
-    #[prost(uint64, tag = "1")]
-    pub issuer_star_id: u64,
-    #[prost(uint64, tag = "2")]
-    pub window: u64,
-    #[prost(bytes = "vec", tag = "3")]
-    pub prepared_message: ::prost::alloc::vec::Vec<u8>,
-    #[prost(bytes = "vec", tag = "4")]
-    pub signature: ::prost::alloc::vec::Vec<u8>,
-    /// DER; checked against the on-chain commitment
-    #[prost(bytes = "vec", tag = "5")]
-    pub issuer_public_key: ::prost::alloc::vec::Vec<u8>,
-}
-/// AccessProof is a Semaphore membership proof over the on-chain
-/// SubscriberRegistry set, together with the nullifier that makes it
-/// single-use.
-///
-/// Field elements are 32-byte big-endian values, not decimal strings.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct AccessProof {
-    /// Epoch the proof was built for. Advisory only: the Control Plane rebuilds
-    /// the scope from its own Star id and its own current epoch, and the proof
-    /// must match that.
-    #[prost(uint64, tag = "1")]
-    pub epoch: u64,
-    /// Merkle root of the subscriber set the proof was built against. Accepted
-    /// while the Control Plane recognises it as current or recently superseded:
-    /// any registration moves the root, so a short grace window applies.
-    #[prost(bytes = "vec", tag = "2")]
-    pub merkle_root: ::prost::alloc::vec::Vec<u8>,
-    /// Derived from (secret, epoch, Control Plane Star id, index), and spendable
-    /// once at that Control Plane. The Star id is part of the derivation, so one
-    /// subscriber produces a different nullifier at each Control Plane.
-    #[prost(bytes = "vec", tag = "3")]
-    pub nullifier: ::prost::alloc::vec::Vec<u8>,
-    /// Quota slot within the epoch, in \[0, quota). Each slot yields a distinct
-    /// nullifier. Bound into the proof and cannot be restated afterwards.
-    #[prost(uint32, tag = "4")]
-    pub index: u32,
-    /// Groth16 proof: exactly 8 field elements in the packed order Semaphore
-    /// emits — Ethereum calldata order, in which B's Fq2 coefficients are swapped
-    /// relative to snarkjs.
-    #[prost(bytes = "vec", repeated, tag = "5")]
-    pub points: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-}
-/// VoucherSpend presents one unblinded blind-RSA voucher for redemption.
-///
-/// Deprecated: superseded by AccessProof, and retained only for clients that
-/// have not yet migrated.
-///
-/// The Control Plane verifies the signature against its own epoch key, checks
-/// the token against its local nullifier store, and marks it spent atomically
-/// with session creation. A voucher is redeemable only at the Control Plane
-/// that issued it.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct VoucherSpend {
-    /// Must be the redeeming Control Plane's Star id
-    #[prost(uint64, tag = "1")]
-    pub issuer_star_id: u64,
-    /// Epoch the voucher was issued for
-    #[prost(uint64, tag = "2")]
-    pub epoch: u64,
-    /// The RFC 9474 *prepared message*: randomPrefix(32) ‖ clientToken(32) for
-    /// the SHA384-PSS-Randomized variant — 64 bytes total. This is the value
-    /// the blind signature verifies over.
-    #[prost(bytes = "vec", tag = "3")]
-    pub token: ::prost::alloc::vec::Vec<u8>,
-    /// RFC 9474 blind-RSA signature over `token`
-    #[prost(bytes = "vec", tag = "4")]
     pub signature: ::prost::alloc::vec::Vec<u8>,
 }
 /// TrafficCheckpoint reports cumulative session traffic, signed by the client.
 /// Nodes collect these for reward claims.
 ///
 /// The signing scheme follows how the session was opened:
-/// • wallet-authenticated — 65-byte secp256k1 ECDSA over keccak256(payload),
-/// using the wallet key;
-/// • anonymous — 64-byte Ed25519 over the same payload, verified against
-/// SessionRequest.checkpoint_public_key.
+/// • with SessionRequest.checkpoint_public_key — 64-byte Ed25519 over
+/// keccak256(payload) by that key;
+/// • without one — 65-byte secp256k1 ECDSA over the same digest by the
+/// wallet key.
 ///
-/// A wallet key must not sign checkpoints for an anonymous session.
+/// A session opened on a journal right reports with LedgerPing instead.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TrafficCheckpoint {
     #[prost(string, tag = "1")]
@@ -294,17 +193,15 @@ pub struct TrafficCheckpoint {
 }
 /// SessionEnd notifies CP that client is ending session.
 ///
-/// A wallet session is ended by its wallet's stream, as before. An anonymous
-/// session is ended by its own key: `signature` is the session's Ed25519
-/// checkpoint key over
+/// A session is ended by its wallet's stream, or by its own key: `signature`
+/// is the session's Ed25519 checkpoint key over
 ///
 /// keccak256("singula-end-v1" ‖ session_uuid (36 ASCII bytes)
 /// ‖ final_bytes_uploaded (u64 BE) ‖ final_bytes_downloaded (u64 BE)
 /// ‖ timestamp (i64 BE, Unix seconds))
 ///
 /// over any stream, signed in or not. The Control Plane answers a signed end
-/// with SessionEndResult. Ending the session stops its permission's lease, so
-/// the permission is free again across the network within one lease.
+/// with SessionEndResult.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SessionEnd {
     #[prost(string, tag = "1")]
@@ -328,7 +225,7 @@ pub struct Pong {
 pub struct ControlPlaneMessage {
     #[prost(
         oneof = "control_plane_message::Message",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 17, 18, 19, 20, 21, 22, 23, 24"
     )]
     pub message: ::core::option::Option<control_plane_message::Message>,
 }
@@ -362,10 +259,6 @@ pub mod control_plane_message {
         RegisterCommitmentResult(super::RegisterCommitmentResult),
         #[prost(message, tag = "14")]
         RenewSessionResult(super::RenewSessionResult),
-        #[prost(message, tag = "15")]
-        TakePacketResult(super::TakePacketResult),
-        #[prost(message, tag = "16")]
-        GetIssuerKeyResult(super::GetIssuerKeyResult),
         #[prost(message, tag = "17")]
         ListNodesResult(super::ListNodesResult),
         #[prost(message, tag = "18")]
@@ -771,28 +664,30 @@ pub struct FaucetResult {
     #[prost(string, tag = "3")]
     pub tx_hash: ::prost::alloc::string::String,
 }
-/// GovernanceRequest takes part in the network's governance without ETH:
-/// opening a proposal, voting on one, or replying in its discussion, as a
-/// subscriber or as a Star's owner.
+/// GovernanceRequest takes part in the subscribers' chamber without ETH:
+/// opening a proposal, voting on one, or replying in its discussion, with the
+/// weight of the wallet's Orbits. The protocol pays the gas. A Star's owner is
+/// an operator and votes in the Stars' chamber with its own transaction; this
+/// request refuses the Star functions.
 ///
-/// `call` is the ABI-encoded call to one of ProtocolGovernor's participant
-/// functions (proposeAsStar, proposeAsSubscriber, voteAsStar,
-/// voteAsSubscriber, argueAsStar, argueAsSubscriber). The wallet signs it
+/// `call` is the ABI-encoded call to one of ProtocolGovernor's subscriber
+/// functions (proposeAsSubscriber, voteAsSubscriber, argueAsSubscriber). The
+/// wallet signs it
 /// twice: EIP-712 typed data `Act(wallet, data, nonce, deadline)` in the
 /// governor's domain, which the governor checks before running the call as the
 /// wallet; and a GasStation.relayClient meta-transaction over
 /// `act(wallet, call, act_deadline, act_sig)`, which GasStation pays for.
 ///
 /// The stream need not be signed in: the two signatures already bind the
-/// action to the wallet. The Control Plane checks the call names a participant
-/// function, simulates it, and refuses what would revert. Whether the wallet may do it — weight,
-/// ownership of a Star, the proposal's state — is the governor's to decide.
+/// action to the wallet. The Control Plane checks the call names a subscriber
+/// function, simulates it, and refuses what would revert. Whether the wallet
+/// may do it — its weight, the proposal's state — is the governor's to decide.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GovernanceRequest {
     /// The signer; no sign-in is needed
     #[prost(string, tag = "1")]
     pub wallet: ::prost::alloc::string::String,
-    /// ABI-encoded participant call
+    /// ABI-encoded subscriber call
     #[prost(bytes = "vec", tag = "2")]
     pub call: ::prost::alloc::vec::Vec<u8>,
     /// Unix timestamp — the Act signature's expiry
@@ -916,19 +811,6 @@ pub struct RenewSessionRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub session_uuid: ::prost::alloc::string::String,
-    /// A permission from the window being renewed INTO.
-    ///
-    /// This is how an anonymous session carries on without the tunnel dropping,
-    /// and how a lapsed subscription stops carrying on. A permission for the next
-    /// window needs a fresh membership proof, so a subscriber whose commitment was
-    /// removed cannot obtain one — and their session ends at the boundary without
-    /// anything having to hunt it down.
-    ///
-    /// A permission rather than a proof because the permission is what counts
-    /// sessions: renewing on a bare proof would extend a session without spending
-    /// anything, and a permission would stop meaning one session.
-    #[prost(message, optional, tag = "4")]
-    pub permission: ::core::option::Option<Permission>,
     /// Proof that the sender holds the session, so renewal works over any stream.
     ///
     /// An Ed25519 signature by the session's checkpoint key — the key named in
@@ -1014,111 +896,6 @@ pub struct ListNodesResult {
     #[prost(message, repeated, tag = "2")]
     pub nodes: ::prost::alloc::vec::Vec<ClientNode>,
 }
-/// TakePacketRequest asks for one of the subscription's permissions for this
-/// window, by its index.
-///
-/// Each index is issued once per subscription per window, across the whole
-/// federation rather than per Control Plane: the proof is scoped to the window
-/// and the index, with no CP in it, so the nullifier it spends means the same
-/// thing everywhere.
-///
-/// The message is blinded, so the issuer signs a value it never sees and cannot
-/// link the permission to the request it came from. Validity is pinned by which
-/// key signs: keys are registered per window in VoucherKeyRegistry, and a
-/// verifier accepts a permission only under the key for the window it is in.
-///
-/// Retrying with the same blinded message returns the same signature and costs
-/// nothing: a client that lost the reply keeps its permission. A different
-/// message for an index already issued is refused with `index_taken`.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct TakePacketRequest {
-    #[prost(string, tag = "1")]
-    pub request_id: ::prost::alloc::string::String,
-    /// Membership proof, built against the permission scope for this window and
-    /// `index` rather than a CP scope.
-    #[prost(message, optional, tag = "2")]
-    pub access: ::core::option::Option<AccessProof>,
-    /// Exactly one blinded permission message.
-    #[prost(bytes = "vec", repeated, tag = "3")]
-    pub blinded: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-    /// Which of the subscription's permissions this is, below the published
-    /// count. Each index is taken once per window, network-wide; a
-    /// subscription's devices each take their own.
-    #[prost(uint32, tag = "4")]
-    pub index: u32,
-}
-/// GetIssuerKeyRequest asks which key this Control Plane is blind-signing with.
-///
-/// Needed before a permission can be asked for at all: blinding is done under the
-/// issuer's public key, so a client that does not have it cannot produce the
-/// request. The key is not on chain — only a commitment to it is — so there is
-/// nowhere else to read it from.
-///
-/// Open to an unauthenticated stream, like the permission request it precedes. The
-/// answer is the same public value for every caller and reveals nothing about
-/// who asked.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct GetIssuerKeyRequest {
-    #[prost(string, tag = "1")]
-    pub request_id: ::prost::alloc::string::String,
-}
-/// GetIssuerKeyResult carries the key and what a client needs to check it.
-///
-/// The key is checked, not trusted: VoucherKeyRegistry holds
-/// keccak256(DER ‖ packet_size) for each (issuer, window), committed a window
-/// ahead, and a client that reads that commitment knows it was given the key
-/// every other client was given. Both values needed for the check are here.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct GetIssuerKeyResult {
-    #[prost(string, tag = "1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(bool, tag = "2")]
-    pub success: bool,
-    #[prost(string, tag = "3")]
-    pub error_message: ::prost::alloc::string::String,
-    #[prost(uint64, tag = "4")]
-    pub issuer_star_id: u64,
-    #[prost(uint64, tag = "5")]
-    pub window: u64,
-    /// DER, SubjectPublicKeyInfo
-    #[prost(bytes = "vec", tag = "6")]
-    pub issuer_public_key: ::prost::alloc::vec::Vec<u8>,
-    /// How many permissions a subscription has per window under this key, and
-    /// therefore how many sessions it may hold at once. Part of the on-chain
-    /// commitment, so a client checking the key checks this with it.
-    #[prost(uint32, tag = "7")]
-    pub packet_size: u32,
-}
-/// TakePacketResult carries the blind signature.
-///
-/// The client unblinds it against the state it kept. What it holds afterwards
-/// is a pair — the prepared message and the signature — because the randomized
-/// variant signs the prepared form, not the secret behind it. A client that kept
-/// only its secret would hold a signature it cannot present.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct TakePacketResult {
-    #[prost(string, tag = "1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(bool, tag = "2")]
-    pub success: bool,
-    #[prost(string, tag = "3")]
-    pub error_message: ::prost::alloc::string::String,
-    #[prost(bytes = "vec", repeated, tag = "4")]
-    pub blind_signatures: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-    /// The issuer, so the client knows whose key a verifier must look up, and the
-    /// key itself so it need not fetch it from chain to present the permission.
-    #[prost(uint64, tag = "5")]
-    pub issuer_star_id: u64,
-    /// DER, SubjectPublicKeyInfo
-    #[prost(bytes = "vec", tag = "6")]
-    pub issuer_public_key: ::prost::alloc::vec::Vec<u8>,
-    #[prost(uint64, tag = "7")]
-    pub window: u64,
-    /// The index was taken already, by another of the subscription's devices or
-    /// an earlier request: try another.
-    #[prost(bool, tag = "8")]
-    pub index_taken: bool,
-}
 /// LedgerChallengeRequest asks for a challenge to open a session with.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LedgerChallengeRequest {
@@ -1141,8 +918,12 @@ pub struct LedgerChallenge {
 }
 /// LedgerPing is a session's checkpoint: the client-signed ping and, beside it,
 /// the traffic the CP uses in real time (idle rules, closing a session that
-/// carries traffic without growing). Traffic is not signed and does not reach
-/// the journal.
+/// carries traffic without growing). Traffic is not signed and is not paid
+/// by.
+///
+/// The ping names the session's CP — the one it was opened at — and only that
+/// CP acknowledges it. Another CP takes it and passes it on unacknowledged:
+/// on time a ping is paid without an acknowledgement.
 ///
 /// `right` carries a new day's right into a running session: the first ping of
 /// a window goes with that window's right, and the tunnel stays up across
@@ -1153,7 +934,7 @@ pub struct LedgerChallenge {
 pub struct LedgerPing {
     #[prost(string, tag = "1")]
     pub request_id: ::prost::alloc::string::String,
-    /// canonical encoding, without attestations
+    /// segment record of the ping
     #[prost(bytes = "vec", tag = "2")]
     pub ping: ::prost::alloc::vec::Vec<u8>,
     /// since the session began
@@ -1161,48 +942,27 @@ pub struct LedgerPing {
     pub bytes_up: u64,
     #[prost(uint64, tag = "4")]
     pub bytes_down: u64,
-    /// canonical encoding of the ping's right, when it is new to the session
+    /// segment record of the ping's right, when it is new to the session
     #[prost(bytes = "vec", tag = "5")]
     pub right: ::prost::alloc::vec::Vec<u8>,
 }
-/// LedgerAck answers a LedgerPing. `quorum` is whether a strict majority of one
-/// CP registry version attested the ping; their attestations are here for the
-/// client to check against that version's CPs, read from the chain. A client
-/// moves to another CP when pings stop reaching a quorum — and only a checked
-/// quorum resets that timer.
-#[derive(Clone, PartialEq, ::prost::Message)]
+/// LedgerAck answers a LedgerPing. `ack` is the session's CP's acknowledgement
+/// of the ping — its signer's promise to publish it in time — as a segment
+/// record; the same receipt goes to the session's node. A client checks it
+/// against the CP's signer on chain, and moves to another CP when its CP
+/// stops acknowledging: the node closes a session whose receipts stop coming.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LedgerAck {
     #[prost(string, tag = "1")]
     pub request_id: ::prost::alloc::string::String,
+    /// SHA-256 of what the client signed
     #[prost(bytes = "vec", tag = "2")]
     pub ping_hash: ::prost::alloc::vec::Vec<u8>,
-    #[prost(message, repeated, tag = "3")]
-    pub attestations: ::prost::alloc::vec::Vec<LedgerAttestation>,
-    #[prost(bool, tag = "4")]
-    pub quorum: bool,
     #[prost(string, tag = "5")]
     pub error: ::prost::alloc::string::String,
-    /// registry_version names the CP registry version whose strict majority
-    /// the attestations are, when quorum is set: the client checks them against
-    /// that version's CPs, read from the chain itself.
-    #[prost(bytes = "vec", tag = "6")]
-    pub registry_version: ::prost::alloc::vec::Vec<u8>,
-}
-/// LedgerAttestation: CP `cp` first held the ping at `received_at`, as a CP of
-/// registry version `registry_version`. 65 bytes r ‖ s ‖ v by the CP's signer
-/// over keccak256("singula-attest-v2" ‖ chainId ‖ domain ‖ ping_hash ‖
-/// registry_version ‖ received_at).
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct LedgerAttestation {
-    #[prost(uint64, tag = "1")]
-    pub cp: u64,
-    #[prost(int64, tag = "2")]
-    pub received_at: i64,
-    #[prost(bytes = "vec", tag = "3")]
-    pub sig: ::prost::alloc::vec::Vec<u8>,
-    /// 32 bytes
-    #[prost(bytes = "vec", tag = "4")]
-    pub registry_version: ::prost::alloc::vec::Vec<u8>,
+    /// empty when this CP does not acknowledge the ping; error says why
+    #[prost(bytes = "vec", tag = "7")]
+    pub ack: ::prost::alloc::vec::Vec<u8>,
 }
 /// LedgerSessionStatusRequest: a client whose tunnel dropped asks why.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1231,7 +991,7 @@ pub struct LedgerSessionStatus {
     pub state: i32,
     #[prost(string, tag = "4")]
     pub reason: ::prost::alloc::string::String,
-    /// The latest committed ping's total and time, when there is one.
+    /// The latest ping held here: its total, and when this CP first held it.
     #[prost(uint64, tag = "5")]
     pub total: u64,
     #[prost(int64, tag = "6")]
@@ -1292,15 +1052,10 @@ pub enum ErrorCode {
     SessionNotFound = 6,
     RateLimited = 7,
     Internal = 8,
-    /// The permission presented is held already: by a session open now, or by
-    /// one the client refused after admission, until its lease runs out. Take
-    /// another of the subscription's permissions; this one will not be admitted
-    /// again soon.
-    PermissionSpent = 9,
-    /// The session proof's quota slot was used already this epoch at this
-    /// Control Plane — by another of the subscription's devices, which count
-    /// their slots apart. Prove the next slot.
-    AccessClaimUsed = 10,
+    /// This Control Plane opens no new sessions on rights for now: it owes
+    /// nodes, or has receipts it acknowledged still to post. Ask another CP;
+    /// sessions already open go on.
+    NotAdmitting = 11,
 }
 impl ErrorCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1318,8 +1073,7 @@ impl ErrorCode {
             Self::SessionNotFound => "ERROR_CODE_SESSION_NOT_FOUND",
             Self::RateLimited => "ERROR_CODE_RATE_LIMITED",
             Self::Internal => "ERROR_CODE_INTERNAL",
-            Self::PermissionSpent => "ERROR_CODE_PERMISSION_SPENT",
-            Self::AccessClaimUsed => "ERROR_CODE_ACCESS_CLAIM_USED",
+            Self::NotAdmitting => "ERROR_CODE_NOT_ADMITTING",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1334,8 +1088,7 @@ impl ErrorCode {
             "ERROR_CODE_SESSION_NOT_FOUND" => Some(Self::SessionNotFound),
             "ERROR_CODE_RATE_LIMITED" => Some(Self::RateLimited),
             "ERROR_CODE_INTERNAL" => Some(Self::Internal),
-            "ERROR_CODE_PERMISSION_SPENT" => Some(Self::PermissionSpent),
-            "ERROR_CODE_ACCESS_CLAIM_USED" => Some(Self::AccessClaimUsed),
+            "ERROR_CODE_NOT_ADMITTING" => Some(Self::NotAdmitting),
             _ => None,
         }
     }

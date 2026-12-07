@@ -1,42 +1,30 @@
-//! A session kept alive: reported on and renewed in the background.
+//! A session kept alive by pings in the background.
 
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, MissedTickBehavior};
 
-use super::connect::Singula;
 use super::session::{Session, Traffic};
-use super::store::Store;
-use super::{ClientError, ControlPlaneClient, TunnelSettings, WalletAuth};
-use crate::chain::Rpc;
-use crate::id::{SessionId, StarId, UnixTime};
-use crate::journal::{CloseReason, Committed};
+use super::{ClientError, TunnelSettings};
+use crate::id::{SessionId, StarId};
+use crate::journal::{Ack, CloseReason};
 
 /// How many events wait for the application before the oldest are dropped.
 pub(super) const EVENT_BUFFER: usize = 32;
 
-/// How often a connection pings, reports and renews.
+/// How often a connection pings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Timing {
-    /// Between pings of a session on a right, and before the first. Pings
-    /// are what the node is paid for: the seconds after the last one are not
-    /// counted. Control Planes close a session no ping was recorded for in ten
-    /// minutes.
+    /// Between pings, and before the first. Pings are what the node is paid
+    /// for: the seconds after the last one are not counted. Control Planes
+    /// close a session no ping reached in ten minutes.
     pub ping_every: Duration,
-    /// Before trying again after a ping that reached no majority: a passing
-    /// network error should not cost a whole interval, nor two of them the
-    /// session.
+    /// Before trying again after a ping its Control Plane did not
+    /// acknowledge: a passing network error should not cost a whole
+    /// interval.
     pub ping_retry: Duration,
-    /// Between traffic reports of a wallet's session. Reports are what keeps
-    /// the session's nonce fresh.
-    pub report_every: Duration,
-    /// How long before expiry renewal starts.
-    pub renew_ahead: Duration,
-    /// Between renewal attempts once one has failed.
-    pub renew_retry: Duration,
 }
 
 impl Default for Timing {
@@ -44,9 +32,6 @@ impl Default for Timing {
         Self {
             ping_every: Duration::from_secs(5 * 60),
             ping_retry: Duration::from_secs(30),
-            report_every: Duration::from_secs(30),
-            renew_ahead: Duration::from_secs(10 * 60),
-            renew_retry: Duration::from_secs(60),
         }
     }
 }
@@ -71,41 +56,23 @@ impl<F: Fn() -> Traffic + Send + Sync + 'static> TrafficMeter for F {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Event {
-    /// A ping reached the journal: a strict majority of the Control Planes
-    /// recorded it, as checked against the chain.
-    Pinged {
+    /// The session's Control Plane acknowledged a ping: its signer, as
+    /// registered on chain, took on publishing it in time.
+    Acknowledged {
         /// The seconds it counted.
         total: u64,
-        /// When the majority recorded it, and which registry version they
-        /// belong to.
-        committed: Committed,
-        /// The Control Plane it went through.
-        control_plane: StarId,
+        /// The acknowledgement, checked.
+        ack: Ack,
     },
-    /// A ping reached no majority through any Control Plane; the next one
-    /// will try again.
+    /// The session's Control Plane did not acknowledge a ping. The ping
+    /// went to the other Control Planes too, which publish it unacknowledged;
+    /// the next one tries again.
     PingFailed {
-        /// What went wrong at the last Control Plane tried.
+        /// What went wrong at the session's Control Plane.
         error: ClientError,
         /// Failures in a row so far.
         in_a_row: u32,
     },
-    /// A report was accepted.
-    Reported(Traffic),
-    /// A report failed; the next one will try again.
-    ReportFailed {
-        /// What went wrong.
-        error: ClientError,
-        /// Failures in a row so far.
-        in_a_row: u32,
-    },
-    /// The session was extended.
-    Renewed {
-        /// Its new expiry.
-        expires_at: UnixTime,
-    },
-    /// A renewal failed; it will be retried until the session expires.
-    RenewalFailed(ClientError),
     /// The session is over. Nothing more happens on this connection; open a
     /// new one to carry on.
     Ended(EndReason),
@@ -117,12 +84,18 @@ pub enum Event {
 pub enum EndReason {
     /// The application closed it.
     Closed,
-    /// It expired without being renewed.
-    Expired,
     /// The network closed it, for this reason. Show it, and reconnect: a
     /// new session, on another of the subscription's slots when the reason
     /// is [`CloseReason::Overlap`].
     ClosedByNetwork(CloseReason),
+    /// Its Control Plane stopped acknowledging its pings, and the node would
+    /// soon have closed it for want of receipts. Reconnect through another
+    /// Control Plane: [`ConnectOptions::avoid`](super::ConnectOptions::avoid)
+    /// this one.
+    Unacknowledged {
+        /// The Control Plane that stopped.
+        control_plane: StarId,
+    },
 }
 
 /// An open session, kept alive in the background.
@@ -191,8 +164,8 @@ impl Connection {
         self.events.recv().await
     }
 
-    /// Ends the session at the Control Plane, after a last ping or report
-    /// so its final seconds count.
+    /// Ends the session at its Control Plane, after a last ping so its
+    /// final seconds count.
     pub async fn close(mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -226,123 +199,5 @@ impl Drop for Connection {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-    }
-}
-
-/// What the background task of a wallet's session holds.
-pub(super) struct Keeper<R, S, M> {
-    singula: Singula<R, S>,
-    session: Session,
-    admitting: ControlPlaneClient,
-    reporter: ControlPlaneClient,
-    auth: WalletAuth,
-    meter: M,
-    timing: Timing,
-    events: mpsc::Sender<Event>,
-}
-
-/// A wallet's session just opened, and what keeping it needs.
-pub(super) struct Opened {
-    pub(super) session: Session,
-    pub(super) tunnel: TunnelSettings,
-    pub(super) admitting: ControlPlaneClient,
-    pub(super) reporter: ControlPlaneClient,
-    pub(super) auth: WalletAuth,
-}
-
-impl<R: Rpc + 'static, S: Store + 'static, M: TrafficMeter> Keeper<R, S, M> {
-    /// Starts keeping `opened` and returns its connection.
-    pub(super) fn start(
-        singula: Singula<R, S>,
-        opened: Opened,
-        meter: M,
-        timing: Timing,
-    ) -> Connection {
-        let (events, receiver) = mpsc::channel(EVENT_BUFFER);
-        let (stop, stopped) = oneshot::channel();
-        let parts = Parts::of(&opened.session);
-        let keeper = Self {
-            singula,
-            session: opened.session,
-            admitting: opened.admitting,
-            reporter: opened.reporter,
-            auth: opened.auth,
-            meter,
-            timing,
-            events,
-        };
-        let task = tokio::spawn(keeper.run(stopped));
-        Connection::new(parts, opened.tunnel, receiver, stop, task)
-    }
-
-    async fn run(mut self, mut stopped: oneshot::Receiver<()>) {
-        let mut reports = tokio::time::interval_at(
-            Instant::now() + self.timing.report_every,
-            self.timing.report_every,
-        );
-        // A sleeping laptop wakes to one report, not a burst of them.
-        reports.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut renew_at = self.renewal_due();
-        let mut failed_reports = 0;
-
-        let reason = loop {
-            tokio::select! {
-                _ = &mut stopped => break EndReason::Closed,
-                _ = reports.tick() => {
-                    let traffic = self.meter.traffic();
-                    match self.reporter.report(&mut self.session, traffic).await {
-                        Ok(()) => {
-                            failed_reports = 0;
-                            self.emit(Event::Reported(traffic));
-                        }
-                        Err(error) => {
-                            failed_reports += 1;
-                            self.emit(Event::ReportFailed { error, in_a_row: failed_reports });
-                        }
-                    }
-                }
-                () = tokio::time::sleep_until(renew_at) => {
-                    if self.singula.now() >= self.session.expires_at() {
-                        break EndReason::Expired;
-                    }
-                    match self.admitting.renew(&mut self.session).await {
-                        Ok(()) => {
-                            self.emit(Event::Renewed { expires_at: self.session.expires_at() });
-                            renew_at = self.renewal_due();
-                        }
-                        Err(e) => {
-                            self.emit(Event::RenewalFailed(e));
-                            renew_at = Instant::now() + self.timing.renew_retry;
-                        }
-                    }
-                }
-            }
-        };
-        self.finish(reason).await;
-    }
-
-    /// When renewal should start: `renew_ahead` before expiry.
-    fn renewal_due(&self) -> Instant {
-        let left = u64::try_from(self.session.expires_at().0 - self.singula.now().0).unwrap_or(0);
-        let wait = Duration::from_secs(left).saturating_sub(self.timing.renew_ahead);
-        Instant::now() + wait
-    }
-
-    async fn finish(self, reason: EndReason) {
-        if reason == EndReason::Closed {
-            // Ended rather than left to expire, with its final traffic.
-            let traffic = self.meter.traffic();
-            let _ = self
-                .admitting
-                .end_session(&self.auth, self.session, traffic)
-                .await;
-        }
-        let _ = self.events.try_send(Event::Ended(reason));
-    }
-
-    /// Sends `event` unless the application has stopped reading: a full
-    /// buffer drops the event rather than stalling the session.
-    fn emit(&self, event: Event) {
-        let _ = self.events.try_send(event);
     }
 }

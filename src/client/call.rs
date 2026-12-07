@@ -5,7 +5,7 @@
 //! operations, so nothing breaks when the network underneath changes — when a
 //! tunnel comes up, say, and the next call to the Control Plane travels
 //! through it. A session outlives the call that opened it: the Control Plane
-//! knows it by its checkpoint key, not by a connection.
+//! knows it by its id and the keys that sign for it, not by a connection.
 
 use std::time::Duration;
 
@@ -117,6 +117,9 @@ pub(super) async fn dialogue<T>(
                     if request
                         .is_none_or(|r| e.request_id.is_empty() || e.request_id == r.as_str()) =>
                 {
+                    if e.code == NOT_ADMITTING {
+                        return Err(ClientError::NotAdmitting);
+                    }
                     return Err(ClientError::Refused {
                         code: e.code,
                         message: e.message,
@@ -148,6 +151,9 @@ pub(super) async fn dialogue<T>(
 
 /// `ErrorCode.ERROR_CODE_AUTH_FAILED`.
 const AUTH_FAILED: i32 = 1;
+
+/// `ErrorCode.ERROR_CODE_NOT_ADMITTING`.
+const NOT_ADMITTING: i32 = super::proto::client::ErrorCode::NotAdmitting as i32;
 
 /// A fresh, unguessable request id.
 pub(super) fn request_id() -> RequestId {

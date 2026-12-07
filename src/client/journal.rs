@@ -6,82 +6,38 @@ use super::proto::client::control_plane_message::Message as Inbound;
 use super::proto::client::{self as wire, LedgerSessionState};
 use super::session::Traffic;
 use super::{ClientError, ControlPlaneClient};
-use crate::id::{SessionId, StarId, UnixTime};
-use crate::journal::{
-    AckError, Attestation, CloseReason, Committed, JournalParams, RegistryVersionId, Right,
-    SessionStatus, SignedPing, Versions,
-};
-
-/// A Control Plane's answer to a ping: the attestations it gathered, and
-/// whether it says they make a majority.
-///
-/// Its word is not taken: [`committed`](Self::committed) checks the
-/// attestations against the registry's history.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Ack {
-    /// The ping it answers, as the journal names it.
-    pub ping_hash: [u8; 32],
-    /// Whether the Control Plane says a strict majority of one registry
-    /// version attested it.
-    pub quorum: bool,
-    /// The version it says the majority belongs to.
-    pub version: Option<RegistryVersionId>,
-    /// The attestations: of that version when `quorum` is set, every one it
-    /// holds otherwise.
-    pub attestations: Vec<Attestation>,
-}
-
-impl Ack {
-    /// Whether the ping reached the journal: a strict majority of the
-    /// version the ack names attested it, each with its own key, checked
-    /// against `versions` at `now`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AckError`] saying what is missing. A Control Plane that says
-    /// "quorum" without one, or sends an attestation that does not check
-    /// out, should not carry the session's pings any longer.
-    pub fn committed(
-        &self,
-        versions: &Versions,
-        params: JournalParams,
-        now: UnixTime,
-    ) -> Result<Committed, AckError> {
-        let Some(version) = self.version.filter(|_| self.quorum) else {
-            return Err(AckError::NoQuorum {
-                have: 0,
-                need: versions.latest().quorum(),
-            });
-        };
-        versions.check_ack(params, &self.ping_hash, version, &self.attestations, now)
-    }
-}
+use crate::chain::{Chain, Role, Rpc};
+use crate::id::{SessionId, UnixTime};
+use crate::journal::{Ack, CloseReason, JournalParams, Right, SessionStatus, SignedPing};
 
 impl ControlPlaneClient {
     /// Sends `ping`, with the traffic the session has carried — which the
     /// Control Plane uses to tell an idle session from a stalled one, and
-    /// which reaches nobody else — and returns what it attested.
+    /// which reaches nobody else — and returns its acknowledgement.
+    ///
+    /// Only the Control Plane the ping names, the one its session was opened
+    /// at, acknowledges it; any other takes it and passes it on to the
+    /// journal unacknowledged, and this returns `None`. On time a ping is
+    /// paid without an acknowledgement, so a client whose Control Plane does
+    /// not answer still sends its pings to the others.
     ///
     /// `new_right` carries a new day's right into the running session, with
     /// the first ping made under it: the tunnel stays up across midnight.
     ///
-    /// Any Control Plane takes any session's pings: a client whose pings
-    /// stop reaching a majority through one moves to another and keeps its
-    /// session.
-    ///
     /// # Errors
     ///
     /// Returns [`ClientError::Refused`] if the Control Plane does not take
-    /// the ping, [`ClientError::Untrusted`] if it answers for another ping,
-    /// and any error of the call.
-    pub async fn ping(
+    /// the ping; [`ClientError::Untrusted`] if it answers for another ping,
+    /// or with an acknowledgement its signer on `chain` did not make; and
+    /// any error of the call or the chain read.
+    pub async fn ping<R: Rpc>(
         &self,
+        chain: &Chain<R>,
         params: JournalParams,
         ping: &SignedPing,
         traffic: Traffic,
         new_right: Option<&Right>,
-    ) -> Result<Ack, ClientError> {
+    ) -> Result<Option<Ack>, ClientError> {
         let id = request_id();
         let message = Outbound::LedgerPing(wire::LedgerPing {
             request_id: id.to_string(),
@@ -103,17 +59,33 @@ impl ControlPlaneClient {
             },
         )
         .await?;
-        if !answer.error.is_empty() {
+        // A refusal carries nothing to check: it promises nothing.
+        if !answer.error.is_empty() || (answer.ack.is_empty() && ping.ping.cp == self.star) {
             return Err(ClientError::Refused {
                 code: 0,
-                message: answer.error,
+                message: if answer.error.is_empty() {
+                    "the ping was not acknowledged".to_owned()
+                } else {
+                    answer.error
+                },
             });
         }
-        let ack = decode_ack(&answer)?;
-        if ack.ping_hash != ping.ping.hash(params) {
-            return Err(ClientError::Untrusted("the ack is for another ping"));
+        if answer.ping_hash != ping.ping.hash(params) {
+            return Err(ClientError::Untrusted("the answer is for another ping"));
         }
-        Ok(ack)
+        if answer.ack.is_empty() {
+            // Another session's Control Plane: it passes the ping on.
+            return Ok(None);
+        }
+        let ack =
+            Ack::decode(&answer.ack).ok_or(ClientError::Malformed("an acknowledgement record"))?;
+        if !ack.acknowledges(&ping.ping) || ack.cp != self.star {
+            return Err(ClientError::Untrusted(
+                "the acknowledgement is for another ping",
+            ));
+        }
+        check_signer(chain, params, &ack).await?;
+        Ok(Some(ack))
     }
 
     /// What this Control Plane knows of session `id`: open, or closed and
@@ -157,36 +129,30 @@ impl ControlPlaneClient {
     }
 }
 
-/// An ack as the wire carries it, with every length checked.
-fn decode_ack(a: &wire::LedgerAck) -> Result<Ack, ClientError> {
-    let ping_hash = <[u8; 32]>::try_from(a.ping_hash.as_slice())
-        .map_err(|_| ClientError::Malformed("a ping hash is 32 bytes"))?;
-    let version = match a.registry_version.as_slice() {
-        [] => None,
-        bytes => Some(RegistryVersionId(<[u8; 32]>::try_from(bytes).map_err(
-            |_| ClientError::Malformed("a registry version is 32 bytes"),
-        )?)),
-    };
-    let attestations = a
-        .attestations
-        .iter()
-        .map(|w| {
-            let version = <[u8; 32]>::try_from(w.registry_version.as_slice())
-                .map_err(|_| ClientError::Malformed("a registry version is 32 bytes"))?;
-            let signature = <[u8; 65]>::try_from(w.sig.as_slice())
-                .map_err(|_| ClientError::Malformed("an attestation's signature is 65 bytes"))?;
-            Ok(Attestation::new(
-                StarId(w.cp),
-                UnixTime(w.received_at),
-                RegistryVersionId(version),
-                signature,
-            ))
-        })
-        .collect::<Result<_, ClientError>>()?;
-    Ok(Ack {
-        ping_hash,
-        quorum: a.quorum,
-        version,
-        attestations,
-    })
+/// Checks `ack` was signed by its Control Plane's signer as `StarRegistry`
+/// records it now, and that the Star holds the Control Plane role.
+///
+/// The settlement accepts any signer the Control Plane had during the
+/// window. The current one is what a client can read at once; a Control
+/// Plane that changed its key mid-session fails here and the client moves
+/// on, which costs it nothing it is owed.
+async fn check_signer<R: Rpc>(
+    chain: &Chain<R>,
+    params: JournalParams,
+    ack: &Ack,
+) -> Result<(), ClientError> {
+    let star = chain.star(ack.cp).await?.ok_or(ClientError::Untrusted(
+        "the acknowledging Star is not registered",
+    ))?;
+    if star.role != Role::ControlPlane {
+        return Err(ClientError::Untrusted(
+            "the acknowledging Star is not a Control Plane",
+        ));
+    }
+    if ack.signer(params) != Some(star.signer) {
+        return Err(ClientError::Untrusted(
+            "the acknowledgement is not signed by its Control Plane",
+        ));
+    }
+    Ok(())
 }

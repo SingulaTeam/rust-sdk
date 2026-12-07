@@ -16,6 +16,11 @@ ignore = [
     # arkworks and alloy releases this crate depends on.
     { id = "RUSTSEC-2024-0388", reason = "derivative: transitive via arkworks, unmaintained only" },
     { id = "RUSTSEC-2024-0436", reason = "paste: transitive via arkworks and alloy, unmaintained only" },
+    # curve25519-dalek's AVX-512 backend, through ed25519-dalek and
+    # x25519-dalek 2, which take 4.x only. From 4.2.0 that backend is used
+    # only under `--cfg curve25519_dalek_backend="unstable_avx512"`, which
+    # this crate never sets; the lockfile holds 4.2.0 or later.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend opt-in only from curve25519-dalek 4.2.0" },
 ]
 
 [licenses]

@@ -1,18 +1,22 @@
 //! A session on a right, kept alive by pings in the background.
 //!
 //! Every [`Timing::ping_every`] the session's seconds so far are signed with
-//! the day's right key and sent to a Control Plane — the first one interval
-//! after opening, once the application's tunnel has long been up, since the
-//! seconds before it count all the same. Its answer counts only
-//! once its attestations check out against the chain: a strict majority of
-//! one registry version. When a Control Plane cannot show that, the same
-//! ping goes to the others, and the first that can carries the session from
-//! then on — the tunnel never notices.
+//! the day's right key and sent to the Control Plane that opened it — the
+//! first one interval after opening, once the application's tunnel has long
+//! been up, since the seconds before it count all the same. That Control
+//! Plane answers with an acknowledgement its registered signer made: its
+//! promise to publish the ping in time. A ping it does not acknowledge goes
+//! to the other Control Planes, which publish it unacknowledged, so the
+//! node is still paid when it lands in time.
+//!
+//! A Control Plane that stops acknowledging ends the connection after two
+//! thirds of the network's acknowledgement lag, before the node would close
+//! the session for want of receipts; the application reconnects through
+//! another.
 //!
 //! Past midnight the session carries on under the new day's right, which
 //! travels with its first ping; its seconds count from zero again.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -20,14 +24,13 @@ use tokio::time::Instant;
 
 use super::connect::Singula;
 use super::connection::{Connection, EVENT_BUFFER, EndReason, Event, Parts, Timing, TrafficMeter};
-use super::rights::{DayRight, SlotLease};
+use super::rights::{DayRight, Slot, SlotLease};
 use super::session::Session;
 use super::store::Store;
 use super::{ClientError, ControlPlaneClient, TunnelSettings};
-use crate::chain::Rpc;
-use crate::id::{Epoch, StarId};
-use crate::journal::{AckError, CloseReason, Committed, Ping, SessionStatus, SignedPing};
-use crate::zk::Identity;
+use crate::chain::{ACK_LAG_DEFAULT, Rpc};
+use crate::id::{Epoch, UnixTime};
+use crate::journal::{Ack, CloseReason, Ping, SessionStatus, SignedPing};
 
 /// How long after midnight, by this machine's clock, the new day's right
 /// takes over. The Control Planes' clocks may lag this one; a ping under a
@@ -40,7 +43,7 @@ pub(super) struct OnRight {
     pub(super) session: Session,
     pub(super) tunnel: TunnelSettings,
     pub(super) admitting: ControlPlaneClient,
-    pub(super) identity: Arc<Identity>,
+    pub(super) slot: Slot,
     /// The slot it is on, held while it lives.
     pub(super) lease: SlotLease,
     pub(super) window: Epoch,
@@ -51,16 +54,19 @@ pub(super) struct OnRight {
 struct Pinger<R, S, M> {
     singula: Singula<R, S>,
     session: Session,
+    /// The Control Plane that opened the session: the only one that
+    /// acknowledges its pings.
     admitting: ControlPlaneClient,
-    /// The Control Plane pings go to, until one fails to show a majority.
-    current: ControlPlaneClient,
-    identity: Arc<Identity>,
+    slot: Slot,
     /// The slot it is on: given back when the task ends.
     lease: SlotLease,
     window: Epoch,
     day: DayRight,
     /// When the day's seconds began: the session's opening, or midnight.
     counting_from: Instant,
+    /// When a ping was last acknowledged, or the session opened, by the
+    /// time source: a sleeping machine's pause counts.
+    acknowledged_at: UnixTime,
     /// Whether the day's right still has to travel with a ping.
     right_to_send: bool,
     meter: M,
@@ -80,22 +86,23 @@ pub(super) fn start<R: Rpc + 'static, S: Store + 'static, M: TrafficMeter>(
         session,
         tunnel,
         admitting,
-        identity,
+        slot,
         lease,
         window,
         day,
     } = opened;
     let parts = Parts::of(&session);
+    let acknowledged_at = singula.now();
     let pinger = Pinger {
         singula,
-        current: admitting.clone(),
-        admitting,
         session,
-        identity,
+        admitting,
+        slot,
         lease,
         window,
         day,
         counting_from: Instant::now(),
+        acknowledged_at,
         right_to_send: false,
         meter,
         events,
@@ -106,6 +113,13 @@ pub(super) fn start<R: Rpc + 'static, S: Store + 'static, M: TrafficMeter>(
 
 impl<R: Rpc + 'static, S: Store + 'static, M: TrafficMeter> Pinger<R, S, M> {
     async fn run(mut self, mut stopped: oneshot::Receiver<()>, timing: Timing) {
+        let lag = self
+            .singula
+            .chain()
+            .ack_lag()
+            .await
+            .unwrap_or(ACK_LAG_DEFAULT);
+        let patience = lag * 2 / 3;
         // Each round is timed from the end of the last, so a sleeping laptop
         // wakes to one ping, not a burst of them.
         let mut next = Instant::now() + timing.ping_every;
@@ -114,7 +128,7 @@ impl<R: Rpc + 'static, S: Store + 'static, M: TrafficMeter> Pinger<R, S, M> {
             tokio::select! {
                 _ = &mut stopped => break EndReason::Closed,
                 () = tokio::time::sleep_until(next) => {
-                    if let Some(reason) = self.tick(&mut failed).await {
+                    if let Some(reason) = self.tick(&mut failed, patience).await {
                         break reason;
                     }
                     let wait = if failed == 0 { timing.ping_every } else { timing.ping_retry };
@@ -127,7 +141,7 @@ impl<R: Rpc + 'static, S: Store + 'static, M: TrafficMeter> Pinger<R, S, M> {
 
     /// One round: carry the session into a new day if one began, ping, and
     /// learn whether the network has closed it.
-    async fn tick(&mut self, failed: &mut u32) -> Option<EndReason> {
+    async fn tick(&mut self, failed: &mut u32, patience: Duration) -> Option<EndReason> {
         if let Err(error) = self.roll_over().await {
             // The old right still carries the session until the day ends;
             // the next round tries again.
@@ -138,13 +152,10 @@ impl<R: Rpc + 'static, S: Store + 'static, M: TrafficMeter> Pinger<R, S, M> {
         }
         let total = self.counting_from.elapsed().as_secs();
         match self.ping(total).await {
-            Ok((committed, control_plane)) => {
+            Ok(ack) => {
                 *failed = 0;
-                self.emit(Event::Pinged {
-                    total,
-                    committed,
-                    control_plane,
-                });
+                self.acknowledged_at = self.singula.now();
+                self.emit(Event::Acknowledged { total, ack });
             }
             Err(error) => {
                 *failed += 1;
@@ -152,9 +163,15 @@ impl<R: Rpc + 'static, S: Store + 'static, M: TrafficMeter> Pinger<R, S, M> {
                     error,
                     in_a_row: *failed,
                 });
+                let waited = self.singula.now().0.saturating_sub(self.acknowledged_at.0);
+                if u64::try_from(waited).unwrap_or(0) >= patience.as_secs() {
+                    return Some(EndReason::Unacknowledged {
+                        control_plane: self.admitting.star(),
+                    });
+                }
             }
         }
-        match self.current.session_status(self.session.id()).await {
+        match self.admitting.session_status(self.session.id()).await {
             Ok(SessionStatus::Closed(reason)) => Some(EndReason::ClosedByNetwork(reason)),
             _ => None,
         }
@@ -169,10 +186,7 @@ impl<R: Rpc + 'static, S: Store + 'static, M: TrafficMeter> Pinger<R, S, M> {
         if today <= self.window {
             return Ok(());
         }
-        let day = self
-            .singula
-            .day_right(&self.identity, self.lease.slot(), today)
-            .await?;
+        let day = self.singula.day_right(&self.slot, today).await?;
         let start = self
             .singula
             .chain()
@@ -195,86 +209,71 @@ impl<R: Rpc + 'static, S: Store + 'static, M: TrafficMeter> Pinger<R, S, M> {
         Ok(())
     }
 
-    /// Sends a ping of `total` seconds through the current Control Plane, or
-    /// the first of the others that shows it reached a majority.
-    async fn ping(&mut self, total: u64) -> Result<(Committed, StarId), ClientError> {
-        let params = self.singula.chain().journal_params();
+    /// The ping of `total` seconds, signed by the day's key.
+    fn signed(&self, total: u64) -> Result<SignedPing, ClientError> {
+        let params = self.singula.chain().journal_params()?;
         let ping = Ping::new(
             self.window,
-            self.day.right.nullifier,
+            self.day.right.id(params),
             self.session.id().clone(),
             self.session.node(),
+            self.admitting.star(),
             total,
         );
-        let signed = self.day.key.sign_ping(params, ping);
-        let mut last = match self.ping_at(&self.current.clone(), &signed).await {
-            Ok(committed) => return Ok((committed, self.current.star())),
+        Ok(self.day.key.sign_ping(params, ping))
+    }
+
+    /// Sends a ping of `total` seconds to the session's Control Plane and
+    /// returns its checked acknowledgement. When it gives none, the ping
+    /// goes to the other Control Planes to publish.
+    async fn ping(&mut self, total: u64) -> Result<Ack, ClientError> {
+        let signed = self.signed(total)?;
+        let error = match self.send(&self.admitting.clone(), &signed).await {
+            Ok(Some(ack)) => return Ok(ack),
+            Ok(None) => ClientError::Untrusted("the session's Control Plane passed its ping on"),
             Err(e) => e,
         };
         for cp in self.others().await {
-            match self.ping_at(&cp, &signed).await {
-                Ok(committed) => {
-                    let star = cp.star();
-                    self.current = cp;
-                    return Ok((committed, star));
-                }
-                Err(e) => last = e,
+            if matches!(self.send(&cp, &signed).await, Ok(None)) {
+                break;
             }
         }
-        Err(last)
+        Err(error)
     }
 
-    /// Sends `signed` to `cp` and checks its answer against the chain.
-    async fn ping_at(
+    /// Sends `signed` to `cp`, with the day's right while it still has to
+    /// travel.
+    async fn send(
         &mut self,
         cp: &ControlPlaneClient,
         signed: &SignedPing,
-    ) -> Result<Committed, ClientError> {
-        let params = self.singula.chain().journal_params();
+    ) -> Result<Option<Ack>, ClientError> {
+        let chain = self.singula.chain();
+        let params = chain.journal_params()?;
         let right = self.right_to_send.then_some(&self.day.right);
-        let ack = cp.ping(params, signed, self.meter.traffic(), right).await?;
-        let mut versions = self.singula.versions(false).await?;
-        let mut committed = ack.committed(&versions, params, self.singula.now());
-        if committed == Err(AckError::UnknownVersion) {
-            versions = self.singula.versions(true).await?;
-            committed = ack.committed(&versions, params, self.singula.now());
-        }
-        let committed = committed.map_err(ClientError::NotCommitted)?;
+        let answer = cp
+            .ping(chain, params, signed, self.meter.traffic(), right)
+            .await?;
         self.right_to_send = false;
-        Ok(committed)
+        Ok(answer)
     }
 
     /// Every other Control Plane the chain lists, in random order.
     async fn others(&self) -> Vec<ControlPlaneClient> {
         let mut others = self.singula.control_planes().await.unwrap_or_default();
-        others.retain(|cp| cp.star() != self.current.star());
+        others.retain(|cp| cp.star() != self.admitting.star());
         others
     }
 
-    async fn finish(self, reason: EndReason) {
+    async fn finish(mut self, reason: EndReason) {
         if reason == EndReason::Closed {
             // The seconds since the last ping, so the node is paid for them;
             // then the session's end. Both best effort: the session ends on
             // its own once pings stop.
             let total = self.counting_from.elapsed().as_secs();
-            let params = self.singula.chain().journal_params();
-            let ping = Ping::new(
-                self.window,
-                self.day.right.nullifier,
-                self.session.id().clone(),
-                self.session.node(),
-                total,
-            );
-            let signed = self.day.key.sign_ping(params, ping);
-            let _ = self
-                .current
-                .ping(params, &signed, self.meter.traffic(), None)
-                .await;
+            let _ = self.ping(total).await;
             let traffic = self.meter.traffic();
-            let _ = self
-                .admitting
-                .end_anonymous_session(self.session, traffic)
-                .await;
+            let _ = self.admitting.end_session(self.session, traffic).await;
         }
         if reason == EndReason::ClosedByNetwork(CloseReason::Overlap) {
             self.singula.slot_busy(self.lease.slot(), self.window).await;

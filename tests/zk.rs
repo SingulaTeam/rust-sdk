@@ -16,8 +16,10 @@ use std::str::FromStr as _;
 use ark_ff::PrimeField as _;
 use ark_groth16::{Groth16, PreparedVerifyingKey, Proof, VerifyingKey, prepare_verifying_key};
 use serde_json::Value;
-use singula::Epoch;
 use singula::zk::{AccessProof, Claim, FieldElement, Group, Identity, Prover};
+use singula::{Address, Epoch};
+
+mod common;
 
 /// The JavaScript client's identity, and the group it was tested in.
 const SECRET: &str = "0x08207bd92786697f8bed5caf78eda4d3b78fbc3326eb624744b966e7f94f5f59";
@@ -70,8 +72,8 @@ impl Setup {
     }
 }
 
-/// Right `a` of the journal's fixture: window 10, its key, and the Control
-/// Plane's `SemaphoreHash` of the right's scope and message.
+/// A right key for window 10, and the Control Plane's `SemaphoreHash` of
+/// the scope and message a right for it is proved with.
 const RIGHT_KEY: (&str, &str) = (
     "e417ce2cc31ef29ce38c7a1e75631e8d8c8209a4f508b8e81c74d41c14ccc431",
     "0d2c42f380d728d51d87e4b26261bc4b3d4a6f5459c0b8b6d1077e19ef75c73a",
@@ -103,7 +105,8 @@ fn a_right_proof_passes_the_control_planes_check() {
     let s = Setup::new();
     let proof = s.prove(right_claim(RIGHT_KEY));
     assert!(s.verifies(&proof, RIGHT_MESSAGE, RIGHT_SCOPE));
-    let right = proof.to_right(0);
+    let right = proof.to_right(7);
+    assert_eq!(right.position, 7);
     assert_eq!(right.nullifier.0, proof.nullifier.to_be_bytes());
 
     // One slot, one nullifier a day, whatever key it delegates to.
@@ -116,34 +119,102 @@ fn a_right_proof_passes_the_control_planes_check() {
 }
 
 #[test]
-fn the_fixtures_right_verifies_as_we_hash_it() {
+fn the_fixtures_right_verifies_against_the_tree_the_history_builds() {
     // Made by the JavaScript client library, checked by the Control Plane's
-    // Go journal; here against the scope and message this crate computes.
-    let f: Value = serde_json::from_str(include_str!("data/journal-fixture.json"))
-        .expect("the fixture parses");
+    // Go settlement against the tree at its position; here against the tree
+    // this crate builds from the same history, and the scope and message it
+    // computes.
+    let f = common::fixture();
+    let records = common::records();
+    let v = common::history_vectors();
+    let history = common::vector_history(&v);
+    let position = records["anonPosition"].as_u64().expect("a position");
+    let (start, end) = common::bounds(&v, f["window"].as_u64().expect("a window"));
+    let tree = history.tree(start, end, position).expect("a tree");
+    let members: Vec<FieldElement> = tree
+        .members
+        .iter()
+        .map(|m| FieldElement::from_be_bytes(m).expect("a field element"))
+        .collect();
+    let root = Group::new(&members).expect("a group").root();
+    assert_eq!(
+        hex::encode(root.to_be_bytes()),
+        f["roots"]["sweep"]
+            .as_str()
+            .expect("a root")
+            .trim_start_matches("0x")
+    );
+
     let r = &f["rights"]["a"];
-    let field = |v: &Value| {
-        let bytes = hex::decode(v.as_str().expect("hex").trim_start_matches("0x")).expect("hex");
-        Fr::from_be_bytes_mod_order(&bytes)
+    let claim = Claim::Right {
+        window: Epoch(f["window"].as_u64().expect("a window")),
+        key: (common::bytes(&r["keyX"]), common::bytes(&r["keyY"])),
     };
     let mut points = [[0u8; 32]; 8];
     for (p, v) in points
         .iter_mut()
         .zip(r["points"].as_array().expect("points"))
     {
-        let raw = hex::decode(v.as_str().expect("hex").trim_start_matches("0x")).expect("hex");
-        p[32 - raw.len()..].copy_from_slice(&raw);
+        *p = common::bytes(v);
     }
     let signals = [
-        field(&f["sweepRoot"]),
-        field(&r["nullifier"]),
-        Fr::from_str(RIGHT_MESSAGE).unwrap_or_else(|()| panic!("a field element")),
-        Fr::from_str(RIGHT_SCOPE).unwrap_or_else(|()| panic!("a field element")),
-    ];
+        root,
+        FieldElement::from_be_bytes(&common::bytes(&r["nullifier"])).expect("a field element"),
+        claim.message(),
+        claim.scope(),
+    ]
+    .map(|x| Fr::from_be_bytes_mod_order(&x.to_be_bytes()));
     let proof = unpack(&points).expect("points on their curves");
     assert!(
         Groth16::<Bn254>::verify_proof(&control_plane_key(), &proof, &signals).unwrap_or(false)
     );
+}
+
+#[test]
+fn every_tree_has_the_settlements_root() {
+    let v = common::history_vectors();
+    let history = common::vector_history(&v);
+    for t in v["trees"].as_array().expect("trees") {
+        let Some(want) = t["root"].as_str() else {
+            continue;
+        };
+        let (w, h) = (
+            t["window"].as_u64().expect("w"),
+            t["position"].as_u64().expect("h"),
+        );
+        let (start, end) = common::bounds(&v, w);
+        let tree = history.tree(start, end, h).expect("a tree");
+        let members: Vec<FieldElement> = tree
+            .members
+            .iter()
+            .map(|m| FieldElement::from_be_bytes(m).expect("a field element"))
+            .collect();
+        let root = Group::new(&members).expect("a group").root();
+        assert_eq!(
+            format!("0x{}", hex::encode(root.to_be_bytes())),
+            want,
+            "window {w} at {h}"
+        );
+    }
+}
+
+#[test]
+fn a_window_tree_is_built_where_the_right_should_be() {
+    let v = common::history_vectors();
+    let history = common::vector_history(&v);
+    let (start, end) = common::bounds(&v, 10);
+    let joined: FieldElement = common::fixture()["commitments"][4]
+        .as_str()
+        .expect("a commitment")
+        .parse()
+        .expect("a field element");
+    let tree = history
+        .window_tree(start, end, joined)
+        .expect("builds")
+        .expect("a member");
+    assert_eq!(tree.position, 13);
+    assert_eq!(tree.valid_from.0, 867_600);
+    assert!(tree.group.index_of(joined).is_some());
 }
 
 #[test]
@@ -240,7 +311,7 @@ fn an_identitys_right_key_is_derived_from_its_secret() {
         .expect("valid hex")
         .try_into()
         .expect("32 bytes");
-    let params = JournalParams::new(421_614);
+    let params = JournalParams::new(421_614, Address([1; 20]), Address([2; 20]));
     let from_identity = identity.right_key(params, Epoch(170)).expect("derives");
     let from_bytes = RightKey::derive(&secret, params, Epoch(170)).expect("derives");
     assert_eq!(from_identity.public_key(), from_bytes.public_key());

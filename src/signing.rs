@@ -1,13 +1,11 @@
-//! The key a session signs its reports and renewals with.
+//! The key a session signs its end with.
 //!
 //! The client sends the public half when it opens a session, and the Control
-//! Plane checks every [`Checkpoint`] and [`Renewal`] for that session against
-//! it. The key is generated for the one session and never stored, so the
-//! signatures say nothing about who the client is — only that each came from
-//! whoever opened the session.
+//! Plane checks the session's [`Ending`] against it. The key is generated for
+//! the one session and never stored, so the signature says nothing about who
+//! the client is — only that it came from whoever opened the session.
 //!
-//! [`Checkpoint`]: crate::Checkpoint
-//! [`Renewal`]: crate::Renewal
+//! [`Ending`]: crate::Ending
 
 use std::fmt;
 
@@ -23,19 +21,18 @@ use crate::digest::Digest;
 /// # Examples
 ///
 /// ```
-/// # use singula::{CheckpointKey, Checkpoint, SessionId, UnixTime};
+/// # use singula::{CheckpointKey, Ending, SessionId, UnixTime};
 /// let key = CheckpointKey::generate();
 /// let public = key.public_key(); // goes into the session request
 ///
 /// let session: SessionId = "8f14e45f-ceea-467f-a8d5-1a2b3c4d5e6f".parse()?;
-/// let report = Checkpoint {
+/// let end = Ending {
 ///     session: &session,
-///     bytes_up: 0,
-///     bytes_down: 0,
+///     up: 0,
+///     down: 0,
 ///     timestamp: UnixTime::now(),
-///     nonce: b"from the control plane",
 /// };
-/// let signature = key.sign(&report.digest());
+/// let signature = key.sign(&end.digest());
 /// # let _ = (public, signature);
 /// # Ok::<(), singula::SessionIdError>(())
 /// ```

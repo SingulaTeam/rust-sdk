@@ -52,7 +52,7 @@ pub struct Contracts {
     /// The anonymity set: subscribers' identity commitments, in order.
     pub subscriber_registry: Option<Address>,
     /// Commitments to the keys Control Planes issued per-window permissions
-    /// under, before the shared journal replaced them.
+    /// under, before the journal replaced them.
     pub permission_key_registry: Option<Address>,
     /// Control Planes' published endpoints.
     pub control_plane_registry: Option<Address>,
@@ -68,6 +68,9 @@ pub struct Contracts {
     pub usdc_token: Option<Address>,
     /// The relay that pays gas for users' signed requests.
     pub gas_station: Option<Address>,
+    /// Where Control Planes post the journal's receipts, and what every
+    /// receipt is signed under: see [`JournalParams`](crate::journal::JournalParams).
+    pub journal_settlement: Option<Address>,
 }
 
 /// The protocol's epochs: fixed-length periods counted from a fixed start.

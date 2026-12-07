@@ -60,49 +60,47 @@ async fn the_subscriber_set_builds_a_group() {
 
 #[tokio::test]
 #[ignore = "needs the network and SINGULA_RPC_URL"]
-async fn the_registry_history_ends_in_the_listed_control_planes() {
+async fn the_history_ends_in_the_chains_state() {
+    use singula::journal::Event;
+
     let chain = connect().await;
-    let mut history = singula::chain::RegistryHistory::new();
+    let mut history = singula::chain::ChainHistory::new();
     history
         .refresh(&chain)
         .await
-        .expect("the registry's log is readable");
-    let latest = history.versions().expect("versions").latest().clone();
-    let listed = chain.control_planes().await.expect("readable");
-    for cp in listed {
+        .expect("the history's events are readable");
+    let events = history.history().events();
+
+    // One Registered per commitment slot.
+    let leaves = events
+        .iter()
+        .filter(|e| matches!(e, Event::Registered { .. }))
+        .count();
+    let on_chain = chain.subscriber_commitments().await.expect("readable");
+    assert_eq!(leaves, on_chain.len(), "one leaf per commitment slot");
+
+    // Every listed Control Plane, with the signer its last event names.
+    for cp in chain.control_planes().await.expect("readable") {
         let signer = chain
             .star(cp.star)
             .await
             .expect("readable")
             .expect("exists")
             .signer;
-        assert!(
-            latest.control_planes.contains(&(cp.star, signer)),
-            "listed Control Plane {} with its signer is in the latest version",
+        let last = events.iter().rev().find_map(|e| match e {
+            Event::Signer {
+                star,
+                signer,
+                control_plane,
+                ..
+            } if *star == cp.star => Some((*signer, *control_plane)),
+            _ => None,
+        });
+        assert_eq!(
+            last,
+            Some((signer, true)),
+            "listed Control Plane {}",
             cp.star
         );
-    }
-}
-
-#[tokio::test]
-#[ignore = "needs the network and SINGULA_RPC_URL"]
-async fn the_subscriber_log_reads_every_leaf() {
-    let chain = connect().await;
-    let mut log = singula::chain::SubscriberLog::new();
-    log.refresh(&chain)
-        .await
-        .expect("the registry's log is readable");
-    let on_chain = chain.subscriber_commitments().await.expect("readable");
-    assert_eq!(
-        log.leaves().len(),
-        on_chain.len(),
-        "one leaf per commitment slot"
-    );
-    for (leaf, now) in log.leaves().iter().zip(&on_chain) {
-        assert!(
-            *now == leaf.commitment || *now == [0; 32],
-            "a leaf is as inserted, or removed since"
-        );
-        assert!(leaf.expires_at > leaf.inserted_at);
     }
 }

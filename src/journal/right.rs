@@ -1,14 +1,29 @@
-//! A slot's day, proved anonymously.
+//! A slot's day: anonymous or a wallet's.
 
 use std::fmt;
 
 use sha3::{Digest as _, Keccak256};
 
-use super::{Encoder, Kind};
+use super::wallet::WalletRight;
+use super::{Encoder, JournalParams, Kind};
 use crate::id::Epoch;
 
-/// A right's nullifier: the same for one slot all day, and different every
-/// day, so it names the slot's day and nothing that links two days.
+/// What a right's pings name it by: an anonymous right's nullifier, or a
+/// wallet right's [`wallet_id`](super::wallet_id).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RightId(pub [u8; 32]);
+
+impl fmt::Debug for RightId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RightId(")?;
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))?;
+        write!(f, ")")
+    }
+}
+
+/// An anonymous right's nullifier: the same for one slot all day, and
+/// different every day, so it names the slot's day and nothing that links
+/// two days.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Nullifier(pub [u8; 32]);
 
@@ -20,8 +35,8 @@ impl fmt::Debug for Nullifier {
     }
 }
 
-/// The scope tag of a right: `3`, apart from session (`cp << 96 | …`) and
-/// permission (`2 << 128 | …`) scopes, so no other proof passes for one.
+/// The scope tag of a right: `3`, apart from every other scope a
+/// subscriber's identity proves under, so no other proof passes for one.
 const RIGHT_DOMAIN: u8 = 3;
 
 /// The scope a right for `window` is proved under, as 32 bytes big-endian:
@@ -58,18 +73,23 @@ pub fn right_message(window: Epoch, key: &([u8; 32], [u8; 32])) -> [u8; 32] {
     out
 }
 
-/// A slot's day: a membership proof, against one of the window's subscriber
-/// tree states, whose message binds a [`RightKey`](super::RightKey).
+/// A slot's day, proved anonymously: a Semaphore proof of membership in the
+/// window's subscriber tree at history position `position`, whose message
+/// binds a [`RightKey`](super::RightKey).
+///
+/// The position says which tree: the subscriber registry as the chain's
+/// [`History`](super::History) stood after its first `position` events. A
+/// right built on an older position stays good as the chain goes on, so a
+/// client cut off from the chain for a while still builds one every Control
+/// Plane accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Right {
+pub struct AnonRight {
     /// The day.
     pub window: Epoch,
-    /// Which of the window's tree states the proof is against: 0 for the
-    /// tree at the day's start, `k` for the tree right after the day's
-    /// `k`-th new subscriber.
-    pub state_index: u32,
-    /// The proof's nullifier.
+    /// The history position the proof's tree was built at.
+    pub position: u64,
+    /// The proof's nullifier, which is also the right's [`RightId`].
     pub nullifier: Nullifier,
     /// The right key, `x` and `y`.
     pub key: ([u8; 32], [u8; 32]),
@@ -77,37 +97,37 @@ pub struct Right {
     pub points: [[u8; 32]; 8],
 }
 
-impl Right {
+impl AnonRight {
     /// A right from its parts: a proof made for its window and key, against
-    /// tree state `state_index`.
+    /// the tree at history position `position`.
     #[must_use]
     pub const fn new(
         window: Epoch,
-        state_index: u32,
+        position: u64,
         nullifier: Nullifier,
         key: ([u8; 32], [u8; 32]),
         points: [[u8; 32]; 8],
     ) -> Self {
         Self {
             window,
-            state_index,
+            position,
             nullifier,
             key,
             points,
         }
     }
 
-    /// The canonical encoding a Control Plane takes.
+    /// The segment record, 369 bytes:
     ///
     /// ```text
-    /// 0x01 ‖ window ‖ state index (u32) ‖ nullifier ‖ x ‖ y ‖ points (8 × 32)
+    /// 0x01 ‖ window ‖ position ‖ nullifier ‖ x ‖ y ‖ points (8 × 32)
     /// ```
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Encoder::default();
-        e.u8(Kind::Right as u8)
+        e.u8(Kind::AnonRight as u8)
             .u64(self.window.0)
-            .u32(self.state_index)
+            .u64(self.position)
             .bytes(&self.nullifier.0)
             .bytes(&self.key.0)
             .bytes(&self.key.1);
@@ -115,5 +135,65 @@ impl Right {
             e.bytes(p);
         }
         e.into_bytes()
+    }
+}
+
+/// A slot's right for one day, of either kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Right {
+    /// Proved anonymously. Boxed: a proof is twice a delegation's size.
+    Anon(Box<AnonRight>),
+    /// Delegated by the Orbit's owner; public.
+    Wallet(WalletRight),
+}
+
+impl Right {
+    /// The day it is for.
+    #[must_use]
+    pub fn window(&self) -> Epoch {
+        match self {
+            Self::Anon(r) => r.window,
+            Self::Wallet(r) => r.window,
+        }
+    }
+
+    /// The key it delegates the day to, `x` and `y`.
+    #[must_use]
+    pub fn key(&self) -> ([u8; 32], [u8; 32]) {
+        match self {
+            Self::Anon(r) => r.key,
+            Self::Wallet(r) => r.key,
+        }
+    }
+
+    /// What its pings name it by.
+    #[must_use]
+    pub fn id(&self, params: JournalParams) -> RightId {
+        match self {
+            Self::Anon(r) => RightId(r.nullifier.0),
+            Self::Wallet(r) => r.id(params),
+        }
+    }
+
+    /// Its segment record, as a Control Plane takes it.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Anon(r) => r.encode(),
+            Self::Wallet(r) => r.encode(),
+        }
+    }
+}
+
+impl From<AnonRight> for Right {
+    fn from(r: AnonRight) -> Self {
+        Self::Anon(Box::new(r))
+    }
+}
+
+impl From<WalletRight> for Right {
+    fn from(r: WalletRight) -> Self {
+        Self::Wallet(r)
     }
 }

@@ -6,6 +6,79 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
+The shared journal now settles through the `JournalSettlement` contract,
+which the directory names. Rights are built against the chain's history,
+the session's Control Plane acknowledges each ping, and slots without a
+commitment take wallet rights. Control Planes from before this release do
+not speak it, and this release does not speak to them.
+
+### Security
+
+- `curve25519-dalek` 4.1.3 → 4.2.0 (RUSTSEC-2026-0620), through
+  `ed25519-dalek` and `x25519-dalek`: its AVX-512 backend, which nightly
+  builds selected on their own, is now used only when asked for by name.
+
+### Breaking
+
+- A right is a `journal::Right`, of either kind: `Right::Anon(AnonRight)`,
+  a Semaphore proof at a position of the chain's history, or
+  `Right::Wallet(WalletRight)`. Pings name it by `Right::id`.
+- `Ping::new` takes the right's id and the Control Plane the session was
+  opened at. `JournalParams::new` takes the settlement contract and the
+  directory, and `Chain::journal_params` returns a `Result`: it is
+  `ChainError::NotDeployed` where the directory names no settlement.
+- `ControlPlaneClient::ping` takes the chain and returns the Control
+  Plane's checked acknowledgement, `Option<Ack>`: `None` when the ping is
+  for another Control Plane's session, which it passes on unacknowledged.
+  An acknowledgement whose signer is not the Control Plane's, as
+  `StarRegistry` records it, is `ClientError::Untrusted`.
+- `Event::Pinged` is now `Event::Acknowledged { total, ack }`.
+  `EndReason::Unacknowledged { control_plane }` ends a connection whose
+  Control Plane stopped acknowledging, after two thirds of the network's
+  `ackLag`; reconnect with `ConnectOptions::avoid`.
+- `Access::Wallet` connects on wallet rights rather than a signed-in wallet
+  session.
+- `RightKey` holds no window, and `AccessProof::to_right` takes the right's
+  position.
+- `ControlPlaneClient::end_anonymous_session` is now `end_session`, and ends
+  any session by its own key.
+
+### Added
+
+- `journal::History`: the chain's history as the settlement counts it —
+  activations, slots, registrations, pauses, Control Plane signers — with
+  each window's trees, the position a right is built at
+  (`History::position_for`, `History::window_tree`), and the wallet slots an
+  owner can delegate (`History::wallet_slots`). `chain::ChainHistory` reads
+  it from the finalized blocks. Both are checked against the settlement's
+  own vectors.
+- Wallet rights: `WalletRight`, `wallet_id`, `wallet_key_digest` and
+  `TypedData::wallet_key`. `Singula` asks the wallet to sign once per slot,
+  for a key it keeps on the device until the Orbit's term ends.
+- `Ack`, a Control Plane's acknowledgement, decoded and checked by its
+  signer.
+- `ClientError::NotAdmitting`: a Control Plane opening no new sessions for
+  now. `Singula::connect` asks the next one.
+- `ClientError::NoWalletSlot`, `ConnectOptions::avoid`, `Chain::ack_lag`,
+  `Chain::network`, `SessionId::from_bytes`, `RightKey::generate`, and
+  `Claim::scope` and `Claim::message` made public.
+
+### Removed
+
+- Wallet sessions: `SessionRequest::wallet`, `ControlPlaneClient::report`
+  and `renew`, `Session::report_to`, `Session::wallet` and
+  `Session::expires_at`, `Event::Reported`, `Event::ReportFailed`,
+  `Event::Renewed`, `Event::RenewalFailed`, `EndReason::Expired`, and the
+  `Checkpoint` and `Renewal` digests. A wallet's own slots take wallet
+  rights instead.
+- Majority attestations: `Attestation`, `Committed`, `AckError`,
+  `RegistryVersion`, `Versions`, `chain::RegistryHistory`, and
+  `ClientError::NotCommitted`.
+- `chain::SubscriberLog` and `chain::WindowTree`: the history replaces
+  them.
+
 ## [0.2.3] - 2026-11-25
 
 ### Security
@@ -216,7 +289,8 @@ The first release: the whole client side of the protocol.
 - `Subscription::starts_at`: subscriptions stack, and one activated while
   another still runs starts where it ends.
 
-[Unreleased]: https://github.com/SingulaTeam/rust-sdk/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/SingulaTeam/rust-sdk/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/SingulaTeam/rust-sdk/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/SingulaTeam/rust-sdk/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/SingulaTeam/rust-sdk/compare/v0.2.0...v0.2.1

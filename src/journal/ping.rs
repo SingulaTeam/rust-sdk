@@ -2,71 +2,83 @@
 
 use sha2::{Digest as _, Sha256};
 
-use super::right::Nullifier;
+use super::right::RightId;
 use super::{Encoder, JournalParams, Kind};
 use crate::id::{Epoch, SessionId, StarId};
 
-/// A session's checkpoint: session `session` of the day's right, on node
-/// `node`, has carried `total` seconds so far.
+/// A session's checkpoint: session `session` of the day's right `id`, on
+/// node `node`, opened at Control Plane `cp`, has carried `total` seconds
+/// so far.
 ///
 /// The total counts from zero in every session and, past midnight, from
-/// zero again under the new day's right. The client signs no time: each
-/// Control Plane that stores the ping attests when it first did.
+/// zero again under the new day's right. The client signs no time.
 ///
 /// ```text
-/// signed = SHA-256("singula-ping-v1" ‖ chainId ‖ domain ‖ window ‖ nullifier ‖ session ‖ node ‖ total)
+/// signed = SHA-256("singula-ping-v2" ‖ chainId ‖ domain ‖ window ‖ id ‖ session ‖ node ‖ cp ‖ total)
 /// ```
 ///
-/// with `window`, `node` and `total` 8 bytes big-endian and `session` the
-/// UUID's 16 bytes.
+/// with `window`, `node`, `cp` and `total` 8 bytes big-endian and `session`
+/// the UUID's 16 bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Ping {
     /// The day of the right the ping is made under.
     pub window: Epoch,
-    /// The right's nullifier: which slot's day this is, and nothing more.
-    pub nullifier: Nullifier,
+    /// The right it is made under.
+    pub id: RightId,
     /// The session, as its node named it.
     pub session: SessionId,
     /// The node carrying the session.
     pub node: StarId,
+    /// The Control Plane the session was opened at: the one that
+    /// acknowledges its pings, and is paid a commission on them.
+    pub cp: StarId,
     /// Seconds the session has carried under this right.
     pub total: u64,
 }
 
 impl Ping {
-    /// A ping of session `session` on `node`, `total` seconds in, under the
-    /// right `window`/`nullifier`.
+    /// A ping of session `session` on `node`, opened at `cp`, `total`
+    /// seconds in, under the right `window`/`id`.
     #[must_use]
     pub fn new(
         window: Epoch,
-        nullifier: Nullifier,
+        id: RightId,
         session: SessionId,
         node: StarId,
+        cp: StarId,
         total: u64,
     ) -> Self {
         Self {
             window,
-            nullifier,
+            id,
             session,
             node,
+            cp,
             total,
         }
     }
 
-    /// What the right's key signs, and what names the ping in the journal:
-    /// not the signature, which ECDSA randomises, nor the attestations,
-    /// which grow.
+    /// What the right's key signs, as plain ECDSA-SHA256: the signature is
+    /// over this preimage's SHA-256, [`hash`](Self::hash).
     #[must_use]
-    pub fn hash(&self, params: JournalParams) -> [u8; 32] {
-        let mut e = Encoder::tagged("singula-ping-v1");
+    pub fn preimage(&self, params: JournalParams) -> Vec<u8> {
+        let mut e = Encoder::tagged("singula-ping-v2");
         e.params(params)
             .u64(self.window.0)
-            .bytes(&self.nullifier.0)
+            .bytes(&self.id.0)
             .bytes(&self.session.to_bytes())
             .u64(self.node.0)
+            .u64(self.cp.0)
             .u64(self.total);
-        Sha256::digest(e.into_bytes()).into()
+        e.into_bytes()
+    }
+
+    /// The SHA-256 of [`preimage`](Self::preimage): what names the ping in a
+    /// Control Plane's answer. Not the signature, which ECDSA randomises.
+    #[must_use]
+    pub fn hash(&self, params: JournalParams) -> [u8; 32] {
+        Sha256::digest(self.preimage(params)).into()
     }
 }
 
@@ -83,11 +95,16 @@ pub struct SignedPing {
 }
 
 impl SignedPing {
-    /// The canonical encoding a Control Plane takes: the ping and its
-    /// signature, and no attestations — those are the Control Planes' to add.
+    /// A ping with a signature made elsewhere — a hardware key, say.
+    #[must_use]
+    pub const fn new(ping: Ping, r: [u8; 32], s: [u8; 32]) -> Self {
+        Self { ping, r, s }
+    }
+
+    /// The segment record, 145 bytes:
     ///
     /// ```text
-    /// 0x02 ‖ window ‖ nullifier ‖ session ‖ node ‖ total ‖ r ‖ s ‖ attestations (u32 0)
+    /// 0x02 ‖ window ‖ id ‖ session ‖ node ‖ cp ‖ total ‖ r ‖ s
     /// ```
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -95,13 +112,13 @@ impl SignedPing {
         let mut e = Encoder::default();
         e.u8(Kind::Ping as u8)
             .u64(p.window.0)
-            .bytes(&p.nullifier.0)
+            .bytes(&p.id.0)
             .bytes(&p.session.to_bytes())
             .u64(p.node.0)
+            .u64(p.cp.0)
             .u64(p.total)
             .bytes(&self.r)
-            .bytes(&self.s)
-            .u32(0);
+            .bytes(&self.s);
         e.into_bytes()
     }
 }

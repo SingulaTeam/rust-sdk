@@ -1,9 +1,9 @@
 [package]
 name = "singula"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.87"
-description = "Client SDK for the Singula routing protocol: sessions, reports and anonymous access."
+description = "Client SDK for the Singula routing protocol: anonymous access, sessions and the shared journal."
 license = "MIT OR Apache-2.0"
 keywords = ["singula", "privacy", "zero-knowledge", "networking", "protocol"]
 categories = ["cryptography", "network-programming"]
@@ -21,7 +21,7 @@ chain = ["dep:alloy-primitives", "dep:alloy-sol-types"]
 ## A JSON-RPC transport over HTTPS for `chain`.
 http = ["chain", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:webpki-root-certs"]
 ## Talking to Control Planes: nodes, sessions on a day's right and their
-## pings, wallet sessions, over gRPC with TLS.
+## pings, wallet operations, over gRPC with TLS.
 client = [
     "chain",
     "zk",

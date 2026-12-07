@@ -33,18 +33,19 @@ The crate is not on crates.io yet. Take it from this repository, pinned to a tag
 
 ```toml
 [dependencies]
-singula = { git = "https://github.com/SingulaTeam/rust-sdk", tag = "v0.2.3", features = ["client", "http"] }
+singula = { git = "https://github.com/SingulaTeam/rust-sdk", tag = "v0.3.0", features = ["client", "http"] }
 ```
 
 Build the API documentation locally with `cargo doc --open --all-features`.
 
 ## What it does
 
-- **Anonymous access.** Each day, each slot of a subscription proves, in zero knowledge, that it is in the day's subscriber tree, and delegates the day to a key bound into the proof. The Control Plane learns that *a* paid slot connected today and nothing more. Semaphore v4, with the circuit bundled: proving needs no files and no network, and takes about 50 ms.
-- **Sessions that keep themselves.** `connect` opens a session and returns a `Connection` whose background task pings every five minutes. A ping counts once a strict majority of Control Planes has recorded it — checked against the chain, not taken from the one asked — and moves to another Control Plane when one cannot show that. Sessions run on past midnight on the next day's right, and a session the network closes ends with the reason.
+- **Anonymous access.** Each day, each slot of a subscription proves, in zero knowledge, that it is in the day's subscriber tree — built by the client itself from the chain's history — and delegates the day to a key bound into the proof. The Control Plane learns that *a* paid slot connected today and nothing more. Semaphore v4, with the circuit bundled: proving needs no files and no network, and takes about 50 ms.
+- **Sessions that keep themselves.** `connect` opens a session and returns a `Connection` whose background task pings every five minutes. The Control Plane that opened the session answers each ping with an acknowledgement, signed by its signer as registered on chain: its promise to publish the ping in the shared journal in time. A ping it does not acknowledge also goes to the other Control Planes; if acknowledgements stop, the connection ends with `EndReason::Unacknowledged` well before the node would close the session, and `ConnectOptions::avoid` reconnects elsewhere. A Control Plane not admitting new sessions passes `connect` on to the next. Sessions run on past midnight on the next day's right, and a session the network closes ends with the reason.
+- **Wallet rights, where privacy is not wanted.** Slots an Orbit activated without commitments take rights the owner's wallet delegates instead (`Access::Wallet`): one signature per slot for a key on the device, then no proofs. Such a right is public. It names the Orbit and slot, and the journal's published segments show which nodes and Control Planes the Orbit used and for how long. Use it for an operator's own devices or a service account, and anonymous access everywhere else.
 - **Wallet operations without gas.** Buy (`mint`), activate — which joins the anonymity set in the same transaction — and register, relayed by a Control Plane. The wallet signs EIP-712 intents; the Control Plane cannot change them.
 - **Governance without gas.** Open a proposal, vote on it or reply in its discussion (`governance`), as a subscriber or as a Star's owner. The wallet signs the action; a Control Plane relays it and `GasStation` pays.
-- **Everything checked against the chain.** Which Control Planes exist and with which keys, who runs a node, the tree a right is proved against: all read through the one pinned `SingulaProtocol` address, never taken from the party being checked.
+- **Everything checked against the chain.** Which Control Planes exist and with which keys, who signs an acknowledgement, who runs a node, the tree a right is proved against: all read through the one pinned `SingulaProtocol` address, never taken from the party being checked.
 
 ## Features
 
@@ -65,7 +66,7 @@ Build the API documentation locally with `cargo doc --open --all-features`.
 |----------------|--------------------------------------------------------|----------------------------------|
 | `Rpc`          | Reaching an Ethereum node                              | `HttpRpc`                        |
 | `Wallet`       | Signing as the subscriber                              | `LocalWallet` (key in memory)    |
-| `Store`        | Keeping identities and sign-ins across runs            | `FileStore`, `MemoryStore`       |
+| `Store`        | Keeping identities, sign-ins and wallet delegations    | `FileStore`, `MemoryStore`       |
 | `TrafficMeter` | Counting a session's bytes                             | any `Fn() -> Traffic`            |
 | `TimeSource`   | The time, if the device's clock cannot be trusted      | `SystemTime`                     |
 
@@ -80,7 +81,7 @@ Build the API documentation locally with `cargo doc --open --all-features`.
 
 ## Lower level
 
-`Singula` is built from public pieces, which you can use directly: `chain::Chain` for reads (with `RegistryHistory` and `SubscriberLog` for the journal), `client::ControlPlaneClient` for single calls to a Control Plane, `zk::{Identity, Group, Prover}` for proofs, `journal` for rights, pings and attestations, and the core types (`SessionKeypair`, `CheckpointKey`) for the session's wire formats.
+`Singula` is built from public pieces, which you can use directly: `chain::Chain` for reads (with `ChainHistory` for the history rights are built on), `client::ControlPlaneClient` for single calls to a Control Plane, `zk::{Identity, Group, Prover}` for proofs, `journal` for rights, pings and acknowledgements, and the core types (`SessionKeypair`, `CheckpointKey`) for the session's wire formats.
 
 ## Minimum supported Rust version
 

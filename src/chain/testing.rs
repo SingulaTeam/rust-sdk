@@ -8,6 +8,16 @@ use alloy_sol_types::SolCall;
 use super::rpc::{Block, Header, Log, LogFilter, Rpc, RpcError};
 use crate::id::{Address, UnixTime};
 
+/// The settlement contract the mock directory names.
+pub(crate) const JOURNAL_SETTLEMENT: Address = Address([0x5e; 20]);
+
+/// A directory name as `bytes32`.
+pub(crate) fn name(name: &str) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    key[..name.len()].copy_from_slice(name.as_bytes());
+    key
+}
+
 /// Answers calls from a table, and records which blocks were asked for.
 pub(crate) struct MockRpc {
     pub(crate) chain_id: u64,
@@ -64,6 +74,13 @@ impl MockRpc {
             super::Network::ARBITRUM_SEPOLIA.directory,
             &super::contracts::ISingulaProtocol::snapshotCall {},
             snapshot,
+        );
+        rpc.answer(
+            super::Network::ARBITRUM_SEPOLIA.directory,
+            &super::contracts::ISingulaProtocol::contractForCall {
+                name: name("JournalSettlement").into(),
+            },
+            &alloy_primitives::Address::from(JOURNAL_SETTLEMENT.0),
         );
         rpc
     }

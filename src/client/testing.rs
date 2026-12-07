@@ -32,9 +32,8 @@ use super::proto::server::client::client_service_server::{ClientService, ClientS
 use super::relay::{Relay, relay_digest};
 use super::wallet::{Act, Activation, AddSlots, Message, MintRequest, Permit, Register, TypedData};
 use crate::chain::contracts::{ISubscriptionNFT, ITestToken};
-use crate::digest::{Checkpoint, Renewal};
 use crate::eth;
-use crate::id::{Address, RequestId, SessionId, StarId, UnixTime};
+use crate::id::{Address, SessionId, StarId, UnixTime};
 use crate::sign_in::SignInMessage;
 
 mod journal;
@@ -69,14 +68,12 @@ pub(super) const TX: &str = "0xababababababababababababababababababababababababa
 pub(super) struct State {
     /// Its clock, when a test controls it.
     pub(super) clock: Option<ManualTime>,
-    /// Whether it declines every renewal.
-    pub(super) refuse_renewals: bool,
     /// Whether it relays credentials without the node's signature, as nodes
     /// from before the signature did.
     pub(super) unsigned_credentials: bool,
     pub(super) node_signer: SigningKey,
     sessions: HashMap<String, Held>,
-    /// Sessions ended by their wallet.
+    /// Sessions ended by their key.
     pub(super) ended: Vec<String>,
     /// Relays it accepted, by kind.
     pub(super) relayed: Vec<&'static str>,
@@ -131,9 +128,8 @@ impl State {
 }
 
 struct Held {
-    checkpoint_key: VerifyingKey,
-    nonce: Vec<u8>,
-    wallet: Option<Address>,
+    /// The key that signs the session's end.
+    end_key: VerifyingKey,
 }
 
 /// A running Control Plane.
@@ -152,7 +148,6 @@ impl MockCp {
             governed: Vec::new(),
             sessions_opened: 0,
             clock: None,
-            refuse_renewals: false,
             unsigned_credentials: false,
             journal: MockJournal::new(),
         })))
@@ -238,8 +233,12 @@ impl AdminService for MockCp {
 
 /// The Control Plane's refusal, as it sends one.
 fn refuse(request_id: &str, why: &str) -> Vec<Out> {
+    refuse_with(request_id, wire::ErrorCode::Internal, why)
+}
+
+fn refuse_with(request_id: &str, code: wire::ErrorCode, why: &str) -> Vec<Out> {
     vec![Out::Error(wire::Error {
-        code: 8,
+        code: code.into(),
         message: why.into(),
         request_id: request_id.into(),
     })]
@@ -273,11 +272,9 @@ impl MockCp {
                 price_usdc_wei: "10000000000000000000".into(),
                 ..Default::default()
             })],
-            In::GetIssuerKey(r) => refuse(&r.request_id, "permissions are gone"),
-            In::TakePacket(r) => refuse(&r.request_id, "permissions are gone"),
             In::SessionRequest(r) => {
                 let challenge = stream.challenge.take();
-                self.open(stream.wallet, challenge, r)
+                self.open(challenge, r)
             }
             In::LedgerChallenge(r) => {
                 let mut challenge = [0u8; 32];
@@ -288,14 +285,10 @@ impl MockCp {
                     request_id: r.request_id,
                     challenge: challenge.to_vec(),
                     expires_at: s.now().0 + 60,
-                    cp_star_id: s.journal.challenge_names.0,
+                    cp_star_id: s.journal.challenge_names().0,
                 })]
             }
-            In::LedgerPing(r) => {
-                let mut s = self.state();
-                let now = s.now();
-                vec![Out::LedgerAck(s.journal.ping(&r, now))]
-            }
+            In::LedgerPing(r) => vec![Out::LedgerAck(self.state().journal.ping(&r))],
             In::LedgerSessionStatus(r) => {
                 let s = self.state();
                 let (state, reason) = s
@@ -313,20 +306,10 @@ impl MockCp {
                     last: 0,
                 })]
             }
-            In::TrafficCheckpoint(c) => self.checkpoint(&c),
-            In::RenewSession(r) => self.renew(r),
-            In::SessionEnd(e) if !e.signature.is_empty() => self.end_signed(&e),
-            In::SessionEnd(e) => {
-                let mut s = self.state();
-                let owned = s
-                    .sessions
-                    .get(&e.session_uuid)
-                    .is_some_and(|h| h.wallet.is_some() && h.wallet == *wallet);
-                if owned {
-                    s.ended.push(e.session_uuid);
-                }
-                Vec::new()
-            }
+            // Wallet sessions are gone: a session ends by its own key.
+            In::TrafficCheckpoint(_) => refuse("", "no wallet sessions"),
+            In::RenewSession(r) => refuse(&r.request_id, "no wallet sessions"),
+            In::SessionEnd(e) => self.end_signed(&e),
             In::RegisterCommitment(r) => self.register(*wallet, &r),
             In::ActivationRequest(r) => self.activate(*wallet, &r),
             In::MintRequest(r) => self.mint(*wallet, &r),
@@ -369,25 +352,28 @@ impl MockCp {
         })]
     }
 
-    fn open(
-        &self,
-        wallet: Option<Address>,
-        challenge: Option<[u8; 32]>,
-        r: wire::SessionRequest,
-    ) -> Vec<Out> {
-        if let Some(Err(why)) = r.ledger.as_ref().map(|l| {
-            let mut s = self.state();
-            s.journal.admit(challenge, l, &r.session_public_key)
-        }) {
-            return refuse(&r.request_id, why);
+    fn open(&self, challenge: Option<[u8; 32]>, r: wire::SessionRequest) -> Vec<Out> {
+        if !self.state().journal.admitting {
+            return refuse_with(
+                &r.request_id,
+                wire::ErrorCode::NotAdmitting,
+                "not admitting new sessions",
+            );
         }
-        if r.ledger.is_none() && wallet.is_none() {
-            return refuse(&r.request_id, "not authenticated");
+        let Some(access) = r.ledger.as_ref() else {
+            return refuse(&r.request_id, "a session opens on a right");
+        };
+        if let Err(why) = self
+            .state()
+            .journal
+            .admit(challenge, access, &r.session_public_key)
+        {
+            return refuse(&r.request_id, why);
         }
         let Ok(client_key) = <[u8; 32]>::try_from(r.session_public_key.as_slice()) else {
             return refuse(&r.request_id, "session key");
         };
-        let Some(checkpoint_key) = <[u8; 32]>::try_from(r.checkpoint_public_key.as_slice())
+        let Some(end_key) = <[u8; 32]>::try_from(r.checkpoint_public_key.as_slice())
             .ok()
             .and_then(|k| VerifyingKey::from_bytes(&k).ok())
         else {
@@ -418,15 +404,7 @@ impl MockCp {
             &session,
             &credentials.encode_to_vec(),
         );
-        let challenge = vec![1, 2, 3, 4];
-        s.sessions.insert(
-            session.to_string(),
-            Held {
-                checkpoint_key,
-                nonce: challenge.clone(),
-                wallet,
-            },
-        );
+        s.sessions.insert(session.to_string(), Held { end_key });
         vec![Out::SessionCredentials(wire::SessionCredentials {
             request_id: r.request_id,
             session_uuid: session.to_string(),
@@ -435,7 +413,6 @@ impl MockCp {
             encrypted_credentials: sealed.ciphertext,
             nonce: sealed.nonce.to_vec(),
             expires_at: s.now().0 + 3_600,
-            challenge_nonce: challenge,
             egress_mode: wire::EgressMode::Direct.into(),
             node_signer_signature: if s.unsigned_credentials {
                 Vec::new()
@@ -470,80 +447,13 @@ impl MockCp {
         }
         .digest();
         let signed = Signature::from_slice(&e.signature)
-            .is_ok_and(|sig| held.checkpoint_key.verify(digest.as_bytes(), &sig).is_ok());
+            .is_ok_and(|sig| held.end_key.verify(digest.as_bytes(), &sig).is_ok());
         if !signed {
             return answer(false, "not signed by the session's key");
         }
         s.sessions.remove(&e.session_uuid);
         s.ended.push(e.session_uuid.clone());
         answer(true, "")
-    }
-
-    fn checkpoint(&self, c: &wire::TrafficCheckpoint) -> Vec<Out> {
-        let mut s = self.state();
-        let Some(held) = s.sessions.get_mut(&c.session_uuid) else {
-            return refuse("", "no such session");
-        };
-        let Ok(session) = c.session_uuid.parse::<SessionId>() else {
-            return refuse("", "session id");
-        };
-        let (Ok(up), Ok(down)) = (
-            u64::try_from(c.bytes_uploaded),
-            u64::try_from(c.bytes_downloaded),
-        ) else {
-            return refuse("", "traffic");
-        };
-        let digest = Checkpoint {
-            session: &session,
-            bytes_up: up,
-            bytes_down: down,
-            timestamp: UnixTime(c.timestamp),
-            nonce: &c.nonce,
-        }
-        .digest();
-        if c.nonce != held.nonce || !verifies(&held.checkpoint_key, digest.as_bytes(), &c.signature)
-        {
-            return refuse("", "invalid checkpoint");
-        }
-        let mut next = vec![0; 16];
-        OsRng.fill_bytes(&mut next);
-        held.nonce.clone_from(&next);
-        vec![Out::NonceUpdate(wire::NonceUpdate {
-            session_uuid: c.session_uuid.clone(),
-            next_nonce: next,
-        })]
-    }
-
-    fn renew(&self, r: wire::RenewSessionRequest) -> Vec<Out> {
-        let s = self.state();
-        let Some(held) = s.sessions.get(&r.session_uuid) else {
-            return refuse(&r.request_id, "no such session");
-        };
-        let (Ok(session), Ok(request)) = (
-            r.session_uuid.parse::<SessionId>(),
-            r.request_id.parse::<RequestId>(),
-        ) else {
-            return refuse(&r.request_id, "ids");
-        };
-        let digest = Renewal {
-            session: &session,
-            request: &request,
-            timestamp: UnixTime(r.timestamp),
-        }
-        .digest();
-        let success =
-            !s.refuse_renewals && verifies(&held.checkpoint_key, digest.as_bytes(), &r.signature);
-        vec![Out::RenewSessionResult(wire::RenewSessionResult {
-            request_id: r.request_id,
-            session_uuid: r.session_uuid,
-            success,
-            expires_at: if success { s.now().0 + 7_200 } else { 0 },
-            error_message: if success {
-                String::new()
-            } else {
-                "not this session's key".into()
-            },
-        })]
     }
 
     fn register(&self, wallet: Option<Address>, r: &wire::RegisterCommitmentRequest) -> Vec<Out> {
@@ -849,11 +759,6 @@ fn seal(signer: &SigningKey, client_key: &[u8; 32], session: &SessionId, plain: 
         ciphertext,
         signature,
     }
-}
-
-fn verifies(key: &VerifyingKey, message: &[u8], signature: &[u8]) -> bool {
-    <[u8; 64]>::try_from(signature)
-        .is_ok_and(|s| key.verify(message, &Signature::from_bytes(&s)).is_ok())
 }
 
 /// Whether `signature` over `hash` is `wallet`'s, as a contract checks it.

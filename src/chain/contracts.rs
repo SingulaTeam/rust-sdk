@@ -50,7 +50,8 @@ alloy_sol_types::sol! {
         function getStarIdBySigner(address signer) external view returns (uint256);
 
         // The three events that change who is a Control Plane, and with
-        // which key. `Role` is an enum, an uint8 in the ABI.
+        // which key: part of the settlement's history. `Role` is an enum, an
+        // uint8 in the ABI.
         event StarRegistered(uint256 indexed starId, address indexed owner, address signer);
         event RoleForced(uint256 indexed starId, uint8 oldRole, uint8 newRole, bool withSlashing);
         event SignerUpdated(uint256 indexed starId, address indexed oldSigner, address indexed newSigner);
@@ -132,5 +133,19 @@ alloy_sol_types::sol! {
         function activateWithSignature(
             address wallet, uint256 tokenId, uint256[] calldata commitments, uint256 deadline, bytes calldata signature
         ) external;
+        function serviceStart(uint256 tokenId) external view returns (uint256);
+        function SUBSCRIPTION_DURATION() external view returns (uint64);
+        function clock() external view returns (address);
+
+        // The Orbit events of the settlement's history.
+        event SubscriptionMinted(address indexed recipient, uint256 indexed tokenId, bool payWithEcho, uint8 slots);
+        event SlotsAdded(uint256 indexed tokenId, uint8 extra, uint8 slots, uint256 cost);
+        event SubscriptionActivated(uint256 indexed tokenId, address indexed holder, uint256 activatedAt, uint256 expiresAt);
+    }
+
+    /// The clock Orbits' terms run on, which a pause stops.
+    interface IServiceClock {
+        event Paused(address indexed by, uint256 endsAt);
+        event Unpaused(address indexed by);
     }
 }
