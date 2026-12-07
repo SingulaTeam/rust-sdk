@@ -358,7 +358,7 @@ fn params() -> JournalParams {
 /// An anonymous right of the day, with its key. The test Control Plane
 /// checks the key's signatures, not the proof.
 fn right(nullifier: u8) -> (Right, Arc<RightKey>) {
-    let key = RightKey::derive(&[nullifier; 32], params(), Epoch(window())).expect("derives");
+    let key = RightKey::derive(&[nullifier; 32], params(), Epoch(window()));
     let right = AnonRight::new(
         Epoch(window()),
         0,

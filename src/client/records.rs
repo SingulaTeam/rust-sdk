@@ -16,7 +16,7 @@ use super::auth::WalletAuth;
 use super::store::{Key, Store, StoreError};
 use super::wallet::WalletSignature;
 use crate::id::{Address, Epoch, StarId, UnixTime};
-use crate::journal::RightKey;
+use crate::journal::{KeyScheme, RightKey};
 use crate::zk::Identity;
 
 /// The [`Store`] seen as the SDK's records.
@@ -44,6 +44,10 @@ pub(crate) struct KeptDelegation {
 /// A delegation as stored.
 #[derive(Serialize, Deserialize)]
 struct StoredDelegation {
+    /// The key's scheme. Absent in delegations kept before keys named one:
+    /// those were P-256 keys, which no Control Plane takes any more.
+    #[serde(default)]
+    scheme: u8,
     #[serde(with = "hex_bytes")]
     secret: Vec<u8>,
     not_after: u64,
@@ -123,11 +127,16 @@ impl<S: Store> Records<'_, S> {
         let Some(stored) = self.json::<StoredDelegation>(&key).await? else {
             return Ok(None);
         };
+        if stored.scheme != KeyScheme::Ed25519.tag() {
+            // A delegation of a key of a retired scheme: the slot is
+            // delegated again, to a new key.
+            return Ok(None);
+        }
         let corrupt = || StoreError::Corrupt(key.to_string());
         let secret: zeroize::Zeroizing<[u8; 32]> =
             zeroize::Zeroizing::new(stored.secret.as_slice().try_into().map_err(|_| corrupt())?);
         Ok(Some(KeptDelegation {
-            key: RightKey::from_secret_bytes(&secret).map_err(|_| corrupt())?,
+            key: RightKey::from_secret_bytes(&secret),
             not_after: Epoch(stored.not_after),
             signature: stored.signature.try_into().map_err(|_| corrupt())?,
         }))
@@ -142,6 +151,7 @@ impl<S: Store> Records<'_, S> {
         kept: &KeptDelegation,
     ) -> Result<(), StoreError> {
         let stored = StoredDelegation {
+            scheme: kept.key.public_key().scheme().tag(),
             secret: kept.key.secret_bytes().to_vec(),
             not_after: kept.not_after.0,
             signature: kept.signature.to_vec(),
@@ -265,5 +275,32 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_delegation_of_a_p256_key_is_not_taken_back() {
+        let store = MemoryStore::new();
+        let records = Records(&store);
+        let wallet = Address([7; 20]);
+        // As a release before key schemes kept it: no scheme, a P-256 scalar.
+        let old = serde_json::json!({
+            "secret": "11".repeat(32),
+            "not_after": 40,
+            "signature": "09".repeat(65),
+        });
+        store
+            .put(
+                &wallet_key_key(421_614, wallet, 3, 1),
+                &serde_json::to_vec(&old).expect("encodes"),
+            )
+            .await
+            .expect("puts");
+        assert!(
+            records
+                .wallet_key(421_614, wallet, 3, 1)
+                .await
+                .expect("reads")
+                .is_none()
+        );
     }
 }

@@ -143,14 +143,15 @@ pub struct SessionRequest {
 pub struct LedgerAccess {
     /// The right, as a segment record (internal/settlement): an anonymous
     /// right — a Semaphore proof, at a position of the chain's history, that a
-    /// paid slot delegated the day to a P-256 key — or a wallet right, the
-    /// Orbit owner's signature delegating a slot without a commitment.
+    /// paid slot delegated the day to a key — or a wallet right, the Orbit
+    /// owner's signature delegating a slot without a commitment. The key names
+    /// its signature scheme; Ed25519 is the only one today.
     #[prost(bytes = "vec", tag = "1")]
     pub right: ::prost::alloc::vec::Vec<u8>,
     /// The challenge from LedgerChallenge on this stream; single use, short-lived.
     #[prost(bytes = "vec", tag = "2")]
     pub challenge: ::prost::alloc::vec::Vec<u8>,
-    /// 64 bytes r ‖ s: P-256 by the right's key over ledgerd.OpenDigest —
+    /// 64 bytes: Ed25519 by the right's key over the 32-byte ledgerd.OpenDigest —
     /// SHA-256("singula-open-v1" ‖ chainId ‖ domain ‖ challenge ‖ cp_star_id ‖
     /// session_public_key), domain the settlement contract's. Binds the session
     /// to this CP and to the key the credentials are sealed to.

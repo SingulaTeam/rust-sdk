@@ -27,6 +27,13 @@ pub(crate) fn raw(v: &Value) -> Vec<u8> {
     hex::decode(s.trim_start_matches("0x")).expect("hex")
 }
 
+/// A right key as the fixture writes it: `u8 scheme ‖ key`.
+pub(crate) fn right_key(v: &Value) -> singula::journal::RightPublicKey {
+    let b = raw(v);
+    assert_eq!(b.first(), Some(&1), "an Ed25519 key");
+    singula::journal::RightPublicKey::Ed25519(b[1..].try_into().expect("32 bytes"))
+}
+
 pub(crate) fn bytes<const N: usize>(v: &Value) -> [u8; N] {
     let raw = raw(v);
     let mut out = [0; N];

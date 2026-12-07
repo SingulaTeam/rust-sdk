@@ -1,6 +1,6 @@
 //! The journal's records and history against the settlement's own vectors.
 //!
-//! `settlement-fixture.json` holds real Semaphore proofs, a P-256 ping
+//! `settlement-fixture.json` holds real Semaphore proofs, an Ed25519 ping
 //! signature, a Control Plane's acknowledgement and a wallet delegation,
 //! made by an independent implementation (singula-star's
 //! `scripts/gen-settlement-fixture.cjs`). `settlement-records.json` and
@@ -12,17 +12,18 @@
 // names: `f` the fixture, `r` its records, `p` the parameters.
 #![allow(clippy::expect_used, clippy::panic, clippy::many_single_char_names)]
 
-use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
-use p256::ecdsa::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 use singula::journal::{
-    Ack, AnonRight, Event, JournalParams, Nullifier, Ping, RightId, SignedPing, WalletRight,
-    open_digest, wallet_id, wallet_key_digest,
+    Ack, AnonRight, Event, JournalParams, Nullifier, Ping, RightId, RightPublicKey, RightSignature,
+    SignedPing, WalletRight, open_digest, wallet_id, wallet_key_digest,
 };
 use singula::{Address, Epoch, SessionId, StarId, UnixTime};
 
 mod common;
-use common::{address, bounds, bytes, fixture, history_vectors, raw, records, vector_history};
+use common::{
+    address, bounds, bytes, fixture, history_vectors, raw, records, right_key, vector_history,
+};
 
 fn params(f: &Value) -> JournalParams {
     JournalParams::new(
@@ -50,7 +51,7 @@ fn anon_right(f: &Value, position: u64) -> AnonRight {
         window(f),
         position,
         Nullifier(bytes(&a["nullifier"])),
-        (bytes(&a["keyX"]), bytes(&a["keyY"])),
+        right_key(&a["key"]),
         points,
     )
 }
@@ -73,7 +74,7 @@ fn wallet_right(f: &Value) -> WalletRight {
         window(f),
         w["token"].as_u64().expect("token"),
         u32::try_from(w["slot"].as_u64().expect("slot")).expect("a u32 slot"),
-        (bytes(&w["keyX"]), bytes(&w["keyY"])),
+        right_key(&w["rightKey"]),
         Epoch(w["notAfter"].as_u64().expect("notAfter")),
         bytes(&w["sig"]),
     )
@@ -85,7 +86,8 @@ fn every_record_encodes_as_the_settlement_does() {
     let position = r["anonPosition"].as_u64().expect("position");
     assert_eq!(anon_right(&f, position).encode(), raw(&r["anonRight"]));
     assert_eq!(wallet_right(&f).encode(), raw(&r["walletRight"]));
-    let signed = SignedPing::new(ping(&f), bytes(&f["ping"]["r"]), bytes(&f["ping"]["s"]));
+    assert_eq!(f["ping"]["scheme"], 1, "Ed25519");
+    let signed = SignedPing::new(ping(&f), RightSignature::Ed25519(bytes(&f["ping"]["sig"])));
     assert_eq!(signed.encode(), raw(&r["ping"]));
 
     let ack = Ack::decode(&raw(&r["ack"])).expect("an acknowledgement record");
@@ -131,15 +133,12 @@ fn the_independent_signatures_check_out() {
     let p = params(&f);
 
     // The client's ping, by right a's key.
-    let a = &f["rights"]["a"];
-    let mut sec1 = vec![4];
-    sec1.extend(raw(&a["keyX"]));
-    sec1.extend(raw(&a["keyY"]));
-    let key = VerifyingKey::from_sec1_bytes(&sec1).expect("a P-256 point");
-    let mut rs = raw(&f["ping"]["r"]);
-    rs.extend(raw(&f["ping"]["s"]));
-    let signature = Signature::from_slice(&rs).expect("r ‖ s");
-    key.verify_prehash(&ping(&f).hash(p), &signature)
+    let RightPublicKey::Ed25519(a) = right_key(&f["rights"]["a"]["key"]) else {
+        panic!("an Ed25519 key");
+    };
+    let key = VerifyingKey::from_bytes(&a).expect("an Ed25519 point");
+    let signature = Signature::from_bytes(&bytes(&f["ping"]["sig"]));
+    key.verify_strict(&ping(&f).hash(p), &signature)
         .expect("the ping verifies by the right's key");
 
     // The CP's acknowledgement, by its signer.

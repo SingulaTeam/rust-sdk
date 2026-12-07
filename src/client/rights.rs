@@ -153,11 +153,7 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
                     .map_err(|_| ClientError::Malformed("the day's tree cannot be built"))?
                     .ok_or(ClientError::NotRegistered)?;
                 let params = self.inner.chain.journal_params()?;
-                let key = Arc::new(
-                    identity
-                        .right_key(params, window)
-                        .map_err(|_| ClientError::Malformed("no right key for the day"))?,
-                );
+                let key = Arc::new(identity.right_key(params, window));
                 let claim = Claim::Right {
                     window,
                     key: key.public_key(),

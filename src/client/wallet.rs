@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::eth;
 use crate::id::{Address, Epoch};
-use crate::journal::JournalParams;
+use crate::journal::{JournalParams, RightPublicKey};
 
 sol! {
     /// `SubscriptionNFT`'s gasless mint intent.
@@ -75,8 +75,8 @@ sol! {
     struct WalletKey {
         uint64 tokenId;
         uint32 slot;
-        bytes32 keyX;
-        bytes32 keyY;
+        uint8 keyScheme;
+        bytes key;
         uint64 notAfter;
     }
 
@@ -222,8 +222,8 @@ impl TypedData {
                 vec![
                     Value::from(m.tokenId.to_string()),
                     json!(m.slot),
-                    Value::from(m.keyX.to_string()),
-                    Value::from(m.keyY.to_string()),
+                    json!(m.keyScheme),
+                    Value::from(m.key.to_string()),
                     Value::from(m.notAfter.to_string()),
                 ],
             ),
@@ -292,7 +292,7 @@ impl TypedData {
         params: JournalParams,
         token: u64,
         slot: u32,
-        key: &([u8; 32], [u8; 32]),
+        key: &RightPublicKey,
         not_after: Epoch,
     ) -> Self {
         let domain = Eip712Domain::new(
@@ -307,8 +307,8 @@ impl TypedData {
             Message::WalletKey(WalletKey {
                 tokenId: token,
                 slot,
-                keyX: key.0.into(),
-                keyY: key.1.into(),
+                keyScheme: key.scheme().tag(),
+                key: key.as_bytes().to_vec().into(),
                 notAfter: not_after.0,
             }),
         )
@@ -713,14 +713,13 @@ mod tests {
             .parse()
             .expect("an address");
         let params = JournalParams::new(421_614, Address([0; 20]), protocol);
-        let key = (
-            hex32("df29d3bac029bfe26f8f6988105f4e70df4c8b8cc6d81da7b7ba54feac2d16ac"),
-            hex32("f70d889888f4c7383a2987d9f2c8c17aa5d9e0e80cdd8abb0bd91447db6e40bf"),
-        );
+        let key = RightPublicKey::Ed25519(hex32(
+            "8b05465295054b7de0436c9edae93bf88950658c49d3947e6114ce7d88617acc",
+        ));
         let data = TypedData::wallet_key(params, 9, 1, &key, Epoch(20));
         assert_eq!(
             hex::encode(data.signing_hash()),
-            "111a7c4fa52da35b2f72d04a390ee64398cfc93087907dc0cbc729fb2596defe"
+            "7bf1b99f79c959aaa2723f79281fdd967197ef1800b885d3ae149d1d4f1b31bc"
         );
         assert_eq!(
             data.signing_hash(),

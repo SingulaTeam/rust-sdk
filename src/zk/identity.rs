@@ -12,7 +12,7 @@ use super::baby_jubjub::BabyJubjub;
 use super::blake512::blake512;
 use super::field::{FieldElement, Poseidon2};
 use crate::id::Epoch;
-use crate::journal::{JournalParams, RightKey, RightKeyError};
+use crate::journal::{JournalParams, RightKey};
 use ark_ec::twisted_edwards::TECurveConfig as _;
 
 /// A Semaphore identity, derived from a wallet signature so the same wallet
@@ -175,15 +175,8 @@ impl Identity {
     /// delegated to. Every device holding the identity derives the same one.
     ///
     /// The derivation's input is the 32 bytes the secret's hex spells.
-    ///
-    /// # Errors
-    ///
-    /// As [`RightKey::derive`]: in practice, never.
-    pub fn right_key(
-        &self,
-        params: JournalParams,
-        window: Epoch,
-    ) -> Result<RightKey, RightKeyError> {
+    #[must_use]
+    pub fn right_key(&self, params: JournalParams, window: Epoch) -> RightKey {
         let mut bytes = Zeroizing::new([0u8; 32]);
         // The secret is "0x" and 64 lowercase hex digits, checked on the way in.
         for (i, pair) in self.secret.as_bytes()[2..].chunks_exact(2).enumerate() {

@@ -21,12 +21,10 @@ fn prove(c: &mut Criterion) {
         return;
     };
     let Ok(prover) = Prover::new() else { return };
-    let key = identity
-        .right_key(
-            JournalParams::new(421_614, Address([1; 20]), Address([2; 20])),
-            Epoch(170),
-        )
-        .expect("derives");
+    let key = identity.right_key(
+        JournalParams::new(421_614, Address([1; 20]), Address([2; 20])),
+        Epoch(170),
+    );
     let claim = Claim::Right {
         window: Epoch(170),
         key: key.public_key(),

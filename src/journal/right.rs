@@ -4,6 +4,7 @@ use std::fmt;
 
 use sha3::{Digest as _, Keccak256};
 
+use super::scheme::RightPublicKey;
 use super::wallet::WalletRight;
 use super::{Encoder, JournalParams, Kind};
 use crate::id::Epoch;
@@ -51,20 +52,19 @@ pub fn right_scope(window: Epoch) -> [u8; 32] {
 }
 
 /// The message a right is proved with, binding its key into the proof:
-/// `keccak256("singula-right-v1" ‖ scope ‖ x ‖ y) >> 8`, as 32 bytes
-/// big-endian.
+/// `keccak256("singula-right-v2" ‖ scope ‖ scheme ‖ key) >> 8`, as 32 bytes
+/// big-endian, with the key as [`RightPublicKey::encode`] writes it.
 ///
 /// # Security
 ///
 /// The message is a public input of the proof, so nobody can take a
 /// client's proof and attach a key of their own.
 #[must_use]
-pub fn right_message(window: Epoch, key: &([u8; 32], [u8; 32])) -> [u8; 32] {
+pub fn right_message(window: Epoch, key: &RightPublicKey) -> [u8; 32] {
     let hash: [u8; 32] = Keccak256::new()
-        .chain_update(b"singula-right-v1")
+        .chain_update(b"singula-right-v2")
         .chain_update(right_scope(window))
-        .chain_update(key.0)
-        .chain_update(key.1)
+        .chain_update(key.encode())
         .finalize()
         .into();
     // Shifted right by one byte, so the value fits the proof's field.
@@ -91,8 +91,8 @@ pub struct AnonRight {
     pub position: u64,
     /// The proof's nullifier, which is also the right's [`RightId`].
     pub nullifier: Nullifier,
-    /// The right key, `x` and `y`.
-    pub key: ([u8; 32], [u8; 32]),
+    /// The right key.
+    pub key: RightPublicKey,
     /// The Groth16 proof as Semaphore packs it, in Ethereum calldata order.
     pub points: [[u8; 32]; 8],
 }
@@ -105,7 +105,7 @@ impl AnonRight {
         window: Epoch,
         position: u64,
         nullifier: Nullifier,
-        key: ([u8; 32], [u8; 32]),
+        key: RightPublicKey,
         points: [[u8; 32]; 8],
     ) -> Self {
         Self {
@@ -117,10 +117,10 @@ impl AnonRight {
         }
     }
 
-    /// The segment record, 369 bytes:
+    /// The segment record, 338 bytes for an Ed25519 key:
     ///
     /// ```text
-    /// 0x01 ‖ window ‖ position ‖ nullifier ‖ x ‖ y ‖ points (8 × 32)
+    /// 0x06 ‖ window ‖ position ‖ nullifier ‖ scheme ‖ key ‖ points (8 × 32)
     /// ```
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -129,8 +129,7 @@ impl AnonRight {
             .u64(self.window.0)
             .u64(self.position)
             .bytes(&self.nullifier.0)
-            .bytes(&self.key.0)
-            .bytes(&self.key.1);
+            .bytes(&self.key.encode());
         for p in &self.points {
             e.bytes(p);
         }
@@ -158,9 +157,9 @@ impl Right {
         }
     }
 
-    /// The key it delegates the day to, `x` and `y`.
+    /// The key it delegates the day to.
     #[must_use]
-    pub fn key(&self) -> ([u8; 32], [u8; 32]) {
+    pub fn key(&self) -> RightPublicKey {
         match self {
             Self::Anon(r) => r.key,
             Self::Wallet(r) => r.key,

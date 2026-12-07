@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use sha3::{Digest as _, Keccak256};
 
 use super::right::RightId;
+use super::scheme::RightPublicKey;
 use super::{Encoder, JournalParams, Kind};
 use crate::id::Epoch;
 
@@ -32,8 +33,8 @@ pub struct WalletRight {
     pub token: u64,
     /// The slot of the Orbit, from 0.
     pub slot: u32,
-    /// The device key, `x` and `y`.
-    pub key: ([u8; 32], [u8; 32]),
+    /// The device key.
+    pub key: RightPublicKey,
     /// The last window the delegation covers.
     pub not_after: Epoch,
     /// `r ‖ s ‖ v` by the Orbit's owner over [`wallet_key_digest`].
@@ -47,7 +48,7 @@ impl WalletRight {
         window: Epoch,
         token: u64,
         slot: u32,
-        key: ([u8; 32], [u8; 32]),
+        key: RightPublicKey,
         not_after: Epoch,
         signature: [u8; 65],
     ) -> Self {
@@ -77,10 +78,10 @@ impl WalletRight {
         wallet_id(params, self.token, self.slot, self.window)
     }
 
-    /// The segment record, 158 bytes:
+    /// The segment record, 127 bytes for an Ed25519 key:
     ///
     /// ```text
-    /// 0x04 ‖ window ‖ token ‖ slot (u32) ‖ x ‖ y ‖ not_after ‖ signature (65)
+    /// 0x07 ‖ window ‖ token ‖ slot (u32) ‖ scheme ‖ key ‖ not_after ‖ signature (65)
     /// ```
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -89,8 +90,7 @@ impl WalletRight {
             .u64(self.window.0)
             .u64(self.token)
             .u32(self.slot)
-            .bytes(&self.key.0)
-            .bytes(&self.key.1)
+            .bytes(&self.key.encode())
             .u64(self.not_after.0)
             .bytes(&self.signature);
         e.into_bytes()
@@ -117,14 +117,16 @@ pub fn wallet_id(params: JournalParams, token: u64, slot: u32, window: Epoch) ->
 ///
 /// ```text
 /// domain: name "Singula", version "1", chainId, verifyingContract = SingulaProtocol
-/// WalletKey(uint64 tokenId, uint32 slot, bytes32 keyX, bytes32 keyY, uint64 notAfter)
+/// WalletKey(uint64 tokenId, uint32 slot, uint8 keyScheme, bytes key, uint64 notAfter)
 /// ```
+///
+/// with `key` the public key without its scheme.
 #[must_use]
 pub fn wallet_key_digest(
     params: JournalParams,
     token: u64,
     slot: u32,
-    key: &([u8; 32], [u8; 32]),
+    key: &RightPublicKey,
     not_after: Epoch,
 ) -> [u8; 32] {
     static DOMAIN_TYPE: LazyLock<[u8; 32]> = LazyLock::new(|| {
@@ -134,7 +136,7 @@ pub fn wallet_key_digest(
     });
     static WALLET_KEY_TYPE: LazyLock<[u8; 32]> = LazyLock::new(|| {
         keccak(&[
-            b"WalletKey(uint64 tokenId,uint32 slot,bytes32 keyX,bytes32 keyY,uint64 notAfter)",
+            b"WalletKey(uint64 tokenId,uint32 slot,uint8 keyScheme,bytes key,uint64 notAfter)",
         ])
     });
     let mut verifying = [0u8; 32];
@@ -150,8 +152,8 @@ pub fn wallet_key_digest(
         WALLET_KEY_TYPE.as_slice(),
         &word(token),
         &word(u64::from(slot)),
-        &key.0,
-        &key.1,
+        &word(u64::from(key.scheme().tag())),
+        &keccak(&[key.as_bytes()]),
         &word(not_after.0),
     ]);
     keccak(&[b"\x19\x01", &domain, &message])

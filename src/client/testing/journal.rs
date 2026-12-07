@@ -3,9 +3,8 @@
 
 use std::collections::HashMap;
 
+use ed25519_dalek::{Signature, VerifyingKey};
 use k256::ecdsa::SigningKey;
-use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
-use p256::ecdsa::{Signature, VerifyingKey};
 
 use super::{CHAIN_ID, CP};
 use crate::chain::Network;
@@ -13,11 +12,9 @@ use crate::chain::testing::JOURNAL_SETTLEMENT;
 use crate::eth;
 use crate::id::{Address, Epoch, SessionId, StarId};
 use crate::journal::{
-    Ack, JournalParams, Ping, RightId, open_digest, wallet_id, wallet_key_digest,
+    Ack, JournalParams, KeyScheme, Ping, RightId, RightPublicKey, open_digest, wallet_id,
+    wallet_key_digest,
 };
-
-/// A right key, `x` and `y`.
-type RightPublicKey = ([u8; 32], [u8; 32]);
 
 /// How the Control Plane answers pings for its own sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,17 +202,18 @@ impl MockJournal {
     fn decode_right(&self, b: &[u8]) -> Result<([u8; 32], RightPublicKey), &'static str> {
         let word = |at: usize| <[u8; 32]>::try_from(&b[at..at + 32]).unwrap_or_default();
         let u64_at = |at: usize| u64::from_be_bytes(b[at..at + 8].try_into().unwrap_or_default());
+        let ed25519 = KeyScheme::Ed25519.tag();
         match (b.first(), b.len()) {
-            // kind, window, position, nullifier, x, y, eight points.
-            (Some(1), 369) => Ok((word(17), (word(49), word(81)))),
-            // kind, window, token, slot, x, y, notAfter, signature.
-            (Some(4), 158) => {
+            // kind, window, position, nullifier, scheme, key, eight points.
+            (Some(6), 338) if b[49] == ed25519 => Ok((word(17), RightPublicKey::Ed25519(word(50)))),
+            // kind, window, token, slot, scheme, key, notAfter, signature.
+            (Some(7), 127) if b[21] == ed25519 => {
                 let window = Epoch(u64_at(1));
                 let token = u64_at(9);
                 let slot = u32::from_be_bytes(b[17..21].try_into().unwrap_or_default());
-                let key = (word(21), word(53));
-                let not_after = Epoch(u64_at(85));
-                let signature: [u8; 65] = b[93..158].try_into().unwrap_or([0; 65]);
+                let key = RightPublicKey::Ed25519(word(22));
+                let not_after = Epoch(u64_at(54));
+                let signature: [u8; 65] = b[62..127].try_into().unwrap_or([0; 65]);
                 if window > not_after {
                     return Err("the delegation has ended");
                 }
@@ -231,24 +229,22 @@ impl MockJournal {
     }
 }
 
-/// Whether `signature`, `r ‖ s`, is the P-256 key's over `digest`.
+/// Whether `signature` is the Ed25519 key's over `digest`, the digest being
+/// the message.
 fn signed(key: &RightPublicKey, digest: &[u8; 32], signature: &[u8]) -> bool {
-    let mut sec1 = vec![4];
-    sec1.extend_from_slice(&key.0);
-    sec1.extend_from_slice(&key.1);
     let (Ok(key), Ok(signature)) = (
-        VerifyingKey::from_sec1_bytes(&sec1),
+        VerifyingKey::from_bytes(&key.as_bytes().try_into().unwrap_or_default()),
         Signature::from_slice(signature),
     ) else {
         return false;
     };
-    key.verify_prehash(digest, &signature).is_ok()
+    key.verify_strict(digest, &signature).is_ok()
 }
 
 /// A client ping and its signature, from its segment record.
 fn decode_ping(b: &[u8]) -> Option<(Ping, Vec<u8>)> {
-    // kind, window, id, session, node, cp, total, r, s.
-    if b.len() != 145 || b[0] != 2 {
+    // kind, window, id, session, node, cp, total, scheme, signature.
+    if b.len() != 146 || b[0] != 8 || b[81] != KeyScheme::Ed25519.tag() {
         return None;
     }
     let u64_at = |at: usize| u64::from_be_bytes(b[at..at + 8].try_into().unwrap_or_default());
@@ -260,5 +256,5 @@ fn decode_ping(b: &[u8]) -> Option<(Ping, Vec<u8>)> {
         StarId(u64_at(65)),
         u64_at(73),
     );
-    Some((ping, b[81..145].to_vec()))
+    Some((ping, b[82..146].to_vec()))
 }

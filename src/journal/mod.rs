@@ -3,7 +3,7 @@
 //!
 //! A subscriber's slot buys one session at a time, every day. Each day the
 //! client shows that the slot is paid — a [`Right`] — and delegates the day
-//! to a P-256 [`RightKey`]. While a session runs, the client signs a [`Ping`]
+//! to a [`RightKey`]. While a session runs, the client signs a [`Ping`]
 //! every few minutes: the session's seconds so far. The session's Control
 //! Plane answers each ping with an [`Ack`], its signer's promise to publish
 //! the ping in time, and hands the same receipt to the session's node. Once a
@@ -46,6 +46,7 @@ mod history;
 mod key;
 mod ping;
 mod right;
+mod scheme;
 mod status;
 mod wallet;
 
@@ -53,9 +54,10 @@ pub use ack::Ack;
 #[cfg(feature = "zk")]
 pub use history::WindowTree;
 pub use history::{Event, History, HistoryError, TreeMembers, WalletSlot};
-pub use key::{RightKey, RightKeyError, open_digest};
+pub use key::{RightKey, open_digest};
 pub use ping::{Ping, SignedPing};
 pub use right::{AnonRight, Nullifier, Right, RightId, right_message, right_scope};
+pub use scheme::{KeyScheme, RightPublicKey, RightSignature};
 pub use status::{CloseReason, SessionStatus};
 pub use wallet::{WalletRight, wallet_id, wallet_key_digest};
 
@@ -184,9 +186,9 @@ impl Encoder {
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Kind {
-    AnonRight = 1,
-    Ping = 2,
-    WalletRight = 4,
+    AnonRight = 6,
+    WalletRight = 7,
+    Ping = 8,
     Ack = 5,
 }
 

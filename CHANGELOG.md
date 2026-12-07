@@ -6,6 +6,42 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-07
+
+Right keys are Ed25519, and every key and signature in a record names its
+scheme, so a later scheme is a new value rather than a new format. Control
+Planes from singula-star f243d1e on read both formats; earlier ones do not
+read this release's records.
+
+### Breaking
+
+- `RightKey` is an Ed25519 key. `public_key()` returns a
+  `journal::RightPublicKey`, `derive` and `from_secret_bytes` no longer
+  fail, and `RightKeyError` is gone. The derivation is
+  `HKDF-SHA256(salt "singula-right-key-v2")` over the chain, domain and
+  window, with no counter: every 32 bytes are a key.
+- `AnonRight::key`, `WalletRight::key`, `Right::key()` and
+  `Claim::Right::key` are a `RightPublicKey`; `right_message`,
+  `wallet_key_digest` and `TypedData::wallet_key` take one.
+- `SignedPing` holds a `RightSignature` in place of `r` and `s`;
+  `SignedPing::new` takes one.
+- Records: anonymous right kind 6, wallet right 7, ping 8, each key written
+  `u8 scheme ‖ key` and each ping signature `u8 scheme ‖ signature`.
+- The proof binds the key as `keccak256("singula-right-v2" ‖ scope ‖
+  scheme ‖ key) >> 8`. A wallet delegation is `WalletKey(uint64 tokenId,
+  uint32 slot, uint8 keyScheme, bytes key, uint64 notAfter)`.
+- A wallet delegation kept by an earlier release is of a P-256 key: it is
+  not read back, and the slot is delegated again, so the wallet signs once
+  more per slot.
+
+### Added
+
+- `journal::KeyScheme`, `RightPublicKey` and `RightSignature`.
+
+### Removed
+
+- The `p256` dependency.
+
 ## [0.3.1] - 2026-12-07
 
 ### Security
@@ -304,7 +340,8 @@ The first release: the whole client side of the protocol.
 - `Subscription::starts_at`: subscriptions stack, and one activated while
   another still runs starts where it ends.
 
-[Unreleased]: https://github.com/SingulaTeam/rust-sdk/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/SingulaTeam/rust-sdk/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/SingulaTeam/rust-sdk/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/SingulaTeam/rust-sdk/compare/v0.2.2...v0.2.3
