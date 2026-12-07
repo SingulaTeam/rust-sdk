@@ -3,6 +3,7 @@
 use sha2::{Digest as _, Sha256};
 
 use super::right::RightId;
+use super::scheme::RightSignature;
 use super::{Encoder, JournalParams, Kind};
 use crate::id::{Epoch, SessionId, StarId};
 
@@ -14,8 +15,10 @@ use crate::id::{Epoch, SessionId, StarId};
 /// zero again under the new day's right. The client signs no time.
 ///
 /// ```text
-/// signed = SHA-256("singula-ping-v2" ‖ chainId ‖ domain ‖ window ‖ id ‖ session ‖ node ‖ cp ‖ total)
+/// hash = SHA-256("singula-ping-v2" ‖ chainId ‖ domain ‖ window ‖ id ‖ session ‖ node ‖ cp ‖ total)
 /// ```
+///
+/// The right's key signs `hash` as its message.
 ///
 /// with `window`, `node`, `cp` and `total` 8 bytes big-endian and `session`
 /// the UUID's 16 bytes.
@@ -59,8 +62,7 @@ impl Ping {
         }
     }
 
-    /// What the right's key signs, as plain ECDSA-SHA256: the signature is
-    /// over this preimage's SHA-256, [`hash`](Self::hash).
+    /// What [`hash`](Self::hash) hashes.
     #[must_use]
     pub fn preimage(&self, params: JournalParams) -> Vec<u8> {
         let mut e = Encoder::tagged("singula-ping-v2");
@@ -74,8 +76,8 @@ impl Ping {
         e.into_bytes()
     }
 
-    /// The SHA-256 of [`preimage`](Self::preimage): what names the ping in a
-    /// Control Plane's answer. Not the signature, which ECDSA randomises.
+    /// The SHA-256 of [`preimage`](Self::preimage): what the right's key
+    /// signs, and what names the ping in a Control Plane's answer.
     #[must_use]
     pub fn hash(&self, params: JournalParams) -> [u8; 32] {
         Sha256::digest(self.preimage(params)).into()
@@ -88,23 +90,21 @@ impl Ping {
 pub struct SignedPing {
     /// The ping.
     pub ping: Ping,
-    /// The signature's `r`, 32 bytes big-endian.
-    pub r: [u8; 32],
-    /// The signature's `s`, 32 bytes big-endian.
-    pub s: [u8; 32],
+    /// The right key's signature over the ping's [`hash`](Ping::hash).
+    pub signature: RightSignature,
 }
 
 impl SignedPing {
     /// A ping with a signature made elsewhere — a hardware key, say.
     #[must_use]
-    pub const fn new(ping: Ping, r: [u8; 32], s: [u8; 32]) -> Self {
-        Self { ping, r, s }
+    pub const fn new(ping: Ping, signature: RightSignature) -> Self {
+        Self { ping, signature }
     }
 
-    /// The segment record, 145 bytes:
+    /// The segment record, 146 bytes for Ed25519:
     ///
     /// ```text
-    /// 0x02 ‖ window ‖ id ‖ session ‖ node ‖ cp ‖ total ‖ r ‖ s
+    /// 0x08 ‖ window ‖ id ‖ session ‖ node ‖ cp ‖ total ‖ scheme ‖ signature
     /// ```
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -117,8 +117,8 @@ impl SignedPing {
             .u64(p.node.0)
             .u64(p.cp.0)
             .u64(p.total)
-            .bytes(&self.r)
-            .bytes(&self.s);
+            .u8(self.signature.scheme().tag())
+            .bytes(self.signature.as_bytes());
         e.into_bytes()
     }
 }

@@ -16,6 +16,7 @@ use std::str::FromStr as _;
 use ark_ff::PrimeField as _;
 use ark_groth16::{Groth16, PreparedVerifyingKey, Proof, VerifyingKey, prepare_verifying_key};
 use serde_json::Value;
+use singula::journal::RightPublicKey;
 use singula::zk::{AccessProof, Claim, FieldElement, Group, Identity, Prover};
 use singula::{Address, Epoch};
 
@@ -74,29 +75,27 @@ impl Setup {
 
 /// A right key for window 10, and the Control Plane's `SemaphoreHash` of
 /// the scope and message a right for it is proved with.
-const RIGHT_KEY: (&str, &str) = (
-    "e417ce2cc31ef29ce38c7a1e75631e8d8c8209a4f508b8e81c74d41c14ccc431",
-    "0d2c42f380d728d51d87e4b26261bc4b3d4a6f5459c0b8b6d1077e19ef75c73a",
-);
+const RIGHT_KEY: &str = "242e1898ba720de0069a9247f2b30b0854b6e2d72a591af3a6adca80c51c000a";
+/// Another Ed25519 key.
+const OTHER_KEY: &str = "8b05465295054b7de0436c9edae93bf88950658c49d3947e6114ce7d88617acc";
 const RIGHT_SCOPE: &str =
     "447793967648333678719443863230786612109752310857686584872885604805821712085";
 const RIGHT_MESSAGE: &str =
-    "52204751582231114037403491615054938693844254530108889856078236979011909626";
+    "432546231181826428347748229832071653303154739144885588306425035619011774974";
 
-fn right_claim(key: (&str, &str)) -> Claim {
+fn right_claim(key: &str) -> Claim {
     right_claim_on(Epoch(10), key)
 }
 
-fn right_claim_on(window: Epoch, key: (&str, &str)) -> Claim {
-    let bytes = |s: &str| -> [u8; 32] {
-        hex::decode(s)
-            .expect("valid hex")
-            .try_into()
-            .expect("32 bytes")
-    };
+fn right_claim_on(window: Epoch, key: &str) -> Claim {
     Claim::Right {
         window,
-        key: (bytes(key.0), bytes(key.1)),
+        key: RightPublicKey::Ed25519(
+            hex::decode(key)
+                .expect("valid hex")
+                .try_into()
+                .expect("32 bytes"),
+        ),
     }
 }
 
@@ -110,7 +109,7 @@ fn a_right_proof_passes_the_control_planes_check() {
     assert_eq!(right.nullifier.0, proof.nullifier.to_be_bytes());
 
     // One slot, one nullifier a day, whatever key it delegates to.
-    let other_key = s.prove(right_claim((RIGHT_KEY.1, RIGHT_KEY.0)));
+    let other_key = s.prove(right_claim(OTHER_KEY));
     assert_eq!(other_key.nullifier, proof.nullifier);
     assert!(
         !s.verifies(&other_key, RIGHT_MESSAGE, RIGHT_SCOPE),
@@ -148,7 +147,7 @@ fn the_fixtures_right_verifies_against_the_tree_the_history_builds() {
     let r = &f["rights"]["a"];
     let claim = Claim::Right {
         window: Epoch(f["window"].as_u64().expect("a window")),
-        key: (common::bytes(&r["keyX"]), common::bytes(&r["keyY"])),
+        key: common::right_key(&r["key"]),
     };
     let mut points = [[0u8; 32]; 8];
     for (p, v) in points
@@ -312,13 +311,10 @@ fn an_identitys_right_key_is_derived_from_its_secret() {
         .try_into()
         .expect("32 bytes");
     let params = JournalParams::new(421_614, Address([1; 20]), Address([2; 20]));
-    let from_identity = identity.right_key(params, Epoch(170)).expect("derives");
-    let from_bytes = RightKey::derive(&secret, params, Epoch(170)).expect("derives");
+    let from_identity = identity.right_key(params, Epoch(170));
+    let from_bytes = RightKey::derive(&secret, params, Epoch(170));
     assert_eq!(from_identity.public_key(), from_bytes.public_key());
-    let next_slot = identity
-        .for_slot(1)
-        .right_key(params, Epoch(170))
-        .expect("derives");
+    let next_slot = identity.for_slot(1).right_key(params, Epoch(170));
     assert_ne!(
         next_slot.public_key(),
         from_identity.public_key(),

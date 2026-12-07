@@ -1,7 +1,7 @@
 //! What a proof is for.
 
 use crate::id::Epoch;
-use crate::journal::{right_message, right_scope};
+use crate::journal::{RightPublicKey, right_message, right_scope};
 
 use super::field::FieldElement;
 
@@ -18,7 +18,7 @@ pub enum Claim {
     ///
     /// ```text
     /// scope   = 3 << 128 | window << 64
-    /// message = keccak256("singula-right-v1" ‖ scope ‖ x ‖ y) >> 8
+    /// message = keccak256("singula-right-v2" ‖ scope ‖ scheme ‖ key) >> 8
     /// ```
     ///
     /// One slot has one nullifier a day, whatever the key; the message binds
@@ -28,10 +28,10 @@ pub enum Claim {
     Right {
         /// The day.
         window: Epoch,
-        /// The right key, `x` and `y`: [`RightKey::public_key`].
+        /// The right key: [`RightKey::public_key`].
         ///
         /// [`RightKey::public_key`]: crate::journal::RightKey::public_key
-        key: ([u8; 32], [u8; 32]),
+        key: RightPublicKey,
     },
 }
 
@@ -73,10 +73,9 @@ mod tests {
         };
         let right = Claim::Right {
             window: Epoch(10),
-            key: (
-                hex32("e417ce2cc31ef29ce38c7a1e75631e8d8c8209a4f508b8e81c74d41c14ccc431"),
-                hex32("0d2c42f380d728d51d87e4b26261bc4b3d4a6f5459c0b8b6d1077e19ef75c73a"),
-            ),
+            key: RightPublicKey::Ed25519(hex32(
+                "242e1898ba720de0069a9247f2b30b0854b6e2d72a591af3a6adca80c51c000a",
+            )),
         };
         assert_eq!(
             right.scope().to_string(),
@@ -84,7 +83,7 @@ mod tests {
         );
         assert_eq!(
             right.message().to_string(),
-            "52204751582231114037403491615054938693844254530108889856078236979011909626"
+            "432546231181826428347748229832071653303154739144885588306425035619011774974"
         );
     }
 }
