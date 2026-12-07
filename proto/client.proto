@@ -5,11 +5,15 @@ package singula.client.v1;
 option go_package = "github.com/singula/star/proto/gen/clientv1";
 
 // ClientService is the interface between client applications and a Control
-// Plane: authentication, session establishment, traffic reporting, and gasless
-// relaying of on-chain transactions.
+// Plane: sessions on the shared journal's rights, and gasless relaying of
+// on-chain transactions.
 //
-// Authentication is by wallet signature. There are no API keys and no
-// registration step.
+// A session opens on a right (SessionRequest.ledger) and needs no other
+// credential: the stream that carries it never says who the client is. A
+// wallet signs in (ClientAuth) only to have the Control Plane relay its own
+// transactions — minting, activating, adding slots, registering a
+// commitment, the test faucet — and to list countries. A stream that signed
+// in cannot open a session on a right, since that would tie the two together.
 //
 // Three operations require no signature, because a caller needs them before a
 // wallet exists:
@@ -19,12 +23,10 @@ option go_package = "github.com/singula/star/proto/gen/clientv1";
 //   • AdminService.ListNodes      — Star identity and liveness. Node network
 //                                   addresses are not included; see admin.proto.
 //
-// Every other operation on this stream is authorised individually, against the
-// entitlement that operation requires.
 service ClientService {
   // Connect establishes a bidirectional stream for real-time communication.
-  // Client sends: authentication, session requests, traffic checkpoints
-  // CP sends: session credentials, status updates, errors
+  // Client sends: sign-in, session requests, pings, relay requests.
+  // CP sends: session credentials, acknowledgements, status updates, errors.
   rpc Connect(stream ClientMessage) returns (stream ControlPlaneMessage);
 }
 
@@ -39,11 +41,14 @@ message ClientMessage {
   // Formerly `take_packet` and `get_issuer_key`: permissions, retired with the
   // anonymous path they served. Sessions open on a journal right instead.
   reserved 13, 14;
+  // Formerly `traffic_checkpoint` and `renew_session`, which kept a session
+  // opened on a wallet sign-in. Every session opens on a right and is kept by
+  // LedgerPing.
+  reserved 3, 12;
 
   oneof message {
     ClientAuth auth = 1;
     SessionRequest session_request = 2;
-    TrafficCheckpoint traffic_checkpoint = 3;
     SessionEnd session_end = 4;
     Pong pong = 5;
     ActivationRequest activation_request = 6;
@@ -51,7 +56,6 @@ message ClientMessage {
     MintRequest mint_request = 8;
     ListCountriesRequest list_countries = 10;
     RegisterCommitmentRequest register_commitment = 11;
-    RenewSessionRequest renew_session = 12;
     ListNodesRequest list_nodes = 15;
     FaucetRequest faucet_request = 16;
     AddSlotsRequest add_slots_request = 17;
@@ -105,9 +109,8 @@ message SessionRequest {
   reserved 6;
   reserved "voucher";
 
-  // Ed25519 public key that signs this session's TrafficCheckpoints, and its
-  // signed SessionEnd and RenewSessionRequest. Must be freshly generated per
-  // session.
+  // Ed25519 public key that signs this session's SessionEnd, so the session
+  // can be ended over any stream. Must be freshly generated per session.
   bytes checkpoint_public_key = 7;
 
   // Set when the client reaches this node through another proxy rather than
@@ -123,7 +126,7 @@ message SessionRequest {
   bool chained = 8;
 
   // Formerly `access` and `permission`, the anonymous path before the shared
-  // journal. A session that is not a wallet's opens on `ledger`.
+  // journal.
   reserved 9, 10;
   reserved "access", "permission";
 
@@ -142,10 +145,9 @@ message SessionRequest {
   // picked every node could steer its clients onto nodes it works with.
   uint64 node_star_id = 11;
 
-  // A session opened on a right (internal/settlement) instead of a wallet
-  // sign-in. The right is the day's slot; the signature proves the sender
-  // holds its key. Set, the stream needs no other credential, and checkpoints
-  // are LedgerPing rather than TrafficCheckpoint.
+  // The right the session opens on (internal/settlement): the day's slot, and
+  // the signature proving the sender holds its key. Required; the stream needs
+  // no other credential, and the session is kept by LedgerPing.
   LedgerAccess ledger = 12;
 }
 
@@ -165,29 +167,11 @@ message LedgerAccess {
   bytes signature = 3;
 }
 
-// TrafficCheckpoint reports cumulative session traffic, signed by the client.
-// Nodes collect these for reward claims.
-//
-// The signing scheme follows how the session was opened:
-//   • with SessionRequest.checkpoint_public_key — 64-byte Ed25519 over
-//     keccak256(payload) by that key;
-//   • without one — 65-byte secp256k1 ECDSA over the same digest by the
-//     wallet key.
-//
-// A session opened on a journal right reports with LedgerPing instead.
-message TrafficCheckpoint {
-  string session_uuid = 1;
-  int64 bytes_uploaded = 2;
-  int64 bytes_downloaded = 3;
-  int64 timestamp = 4;              // Unix timestamp
-  bytes signature = 5;              // secp256k1 or Ed25519, per the scheme above
-  bytes nonce = 6;                  // Current session nonce (rotated per checkpoint)
-}
-
 // SessionEnd notifies CP that client is ending session.
 //
-// A session is ended by its wallet's stream, or by its own key: `signature`
-// is the session's Ed25519 checkpoint key over
+// A session is ended by the stream that opened it, or by its own key:
+// `signature` is the Ed25519 key named in SessionRequest.checkpoint_public_key
+// over
 //
 //   keccak256("singula-end-v1" ‖ session_uuid (36 ASCII bytes)
 //             ‖ final_bytes_uploaded (u64 BE) ‖ final_bytes_downloaded (u64 BE)
@@ -217,6 +201,9 @@ message ControlPlaneMessage {
   reserved 11;
   // Formerly `take_packet_result` and `get_issuer_key_result`.
   reserved 15, 16;
+  // Formerly `nonce_update` and `renew_session_result`, for sessions opened
+  // on a wallet sign-in.
+  reserved 9, 14;
 
   oneof message {
     AuthResult auth_result = 1;
@@ -227,11 +214,9 @@ message ControlPlaneMessage {
     SubscriptionStatus subscription_status = 6;
     ActivationResult activation_result = 7;
     NetworkInfo network_info = 8;
-    NonceUpdate nonce_update = 9;
     MintResult mint_result = 10;
     ListCountriesResponse list_countries_response = 12;
     RegisterCommitmentResult register_commitment_result = 13;
-    RenewSessionResult renew_session_result = 14;
     ListNodesResult list_nodes_result = 17;
     SessionEndResult session_end_result = 18;
     FaucetResult faucet_result = 19;
@@ -248,13 +233,6 @@ message SessionEndResult {
   string session_uuid = 1;
   bool success = 2;
   string error_message = 3;
-}
-
-// NonceUpdate is pushed to the client after each accepted TrafficCheckpoint.
-// The client MUST use next_nonce in its following checkpoint.
-message NonceUpdate {
-  string session_uuid = 1;
-  bytes  next_nonce   = 2;
 }
 
 // AuthResult is sent after ClientAuth.
@@ -299,8 +277,9 @@ message SessionCredentials {
   // Session limits
   int64 expires_at = 9;             // Session expiry (Unix timestamp)
 
-  // Traffic checkpoint challenge nonce (client must include in first TrafficCheckpoint)
-  bytes challenge_nonce = 10;
+  // Formerly `challenge_nonce`, the first TrafficCheckpoint's nonce.
+  reserved 10;
+  reserved "challenge_nonce";
 
   // How this session's node reaches the internet.
   //
@@ -308,18 +287,10 @@ message SessionCredentials {
   // so a failed WARP registration is reported as direct. Self-reported.
   EgressMode egress_mode = 11;
 
-  // Which Control Plane this session's checkpoints must go to, as a Star id.
-  //
-  // Zero, and the answer is "the one you are talking to" — the ordinary case.
-  // It is set when the node serving you belongs to another operator: that
-  // Control Plane generated your challenge nonce and holds the node's stream,
-  // so it is the only party that can turn your reports into payment for the
-  // node. Reporting to anyone else means the node works for nothing.
-  //
-  // Resolve the address yourself from CPEndpointRegistry rather than asking
-  // for it — a Star id names a party the chain can vouch for, an address does
-  // not.
-  uint64 report_to_star_id = 12;
+  // Formerly `report_to_star_id`: a session routed to another operator's
+  // node. A session on a right opens at its node's own Control Plane.
+  reserved 12;
+  reserved "report_to_star_id";
 
   // The node's on-chain signer key over this session's key exchange; see
   // SessionReady.signer_signature in node.proto for the exact digest. Recover
@@ -637,60 +608,6 @@ message CountryEntry {
 message ListCountriesResponse {
   string request_id = 1;
   repeated CountryEntry countries = 2;
-}
-
-// =============================================================================
-// Session renewal
-// =============================================================================
-
-// RenewSessionRequest asks to extend a session that is about to expire.
-//
-// A session is issued for a fixed stretch and then ends. Renewal is how a
-// client that is still entitled carries on without the tunnel dropping — and,
-// more to the point, how one that has stopped being entitled is noticed. The
-// subscription is checked again here, so a lapsed one stops working within a
-// renewal period rather than whenever its last session happened to run out.
-//
-// Send it before expiry, not after: once the session is gone the node has
-// already removed the credentials and there is nothing left to extend.
-message RenewSessionRequest {
-  string request_id   = 1;
-  string session_uuid = 2;
-
-  // Formerly `access` and `permission`, which renewed an anonymous session
-  // before the shared journal. A wallet session needs neither: the Control
-  // Plane re-reads the subscription on chain.
-  reserved 3, 4;
-  reserved "access", "permission";
-
-  // Proof that the sender holds the session, so renewal works over any stream.
-  //
-  // An Ed25519 signature by the session's checkpoint key — the key named in
-  // SessionRequest.checkpoint_public_key, the same one that signs
-  // TrafficCheckpoint — over
-  //
-  //   keccak256("singula-renew-v1" ‖ session_uuid ‖ 0x00 ‖ request_id ‖ timestamp)
-  //
-  // with session_uuid and request_id as UTF-8 bytes, a single zero byte
-  // between them, and timestamp as 8 bytes big-endian. The prefix keeps a checkpoint signature from being accepted
-  // as a renewal and the other way round.
-  //
-  // Without it, the renewal is accepted only on the stream that opened the
-  // session.
-  bytes signature = 5;
-
-  // Unix seconds at signing. Refused when more than five minutes away from
-  // the Control Plane's clock.
-  int64 timestamp = 6;
-}
-
-// RenewSessionResult answers RenewSessionRequest.
-message RenewSessionResult {
-  string request_id   = 1;
-  string session_uuid = 2;
-  bool   success      = 3;
-  int64  expires_at   = 4; // new expiry, Unix seconds, when success is true
-  string error_message = 5;
 }
 
 // =============================================================================

@@ -306,9 +306,6 @@ impl MockCp {
                     last: 0,
                 })]
             }
-            // Wallet sessions are gone: a session ends by its own key.
-            In::TrafficCheckpoint(_) => refuse("", "no wallet sessions"),
-            In::RenewSession(r) => refuse(&r.request_id, "no wallet sessions"),
             In::SessionEnd(e) => self.end_signed(&e),
             In::RegisterCommitment(r) => self.register(*wallet, &r),
             In::ActivationRequest(r) => self.activate(*wallet, &r),
@@ -419,7 +416,6 @@ impl MockCp {
             } else {
                 sealed.signature.to_vec()
             },
-            ..Default::default()
         })]
     }
 

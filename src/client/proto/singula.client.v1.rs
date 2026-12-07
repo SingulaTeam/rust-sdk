@@ -3,7 +3,7 @@
 pub struct ClientMessage {
     #[prost(
         oneof = "client_message::Message",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21"
+        tags = "1, 2, 4, 5, 6, 7, 8, 10, 11, 15, 16, 17, 18, 19, 20, 21"
     )]
     pub message: ::core::option::Option<client_message::Message>,
 }
@@ -15,8 +15,6 @@ pub mod client_message {
         Auth(super::ClientAuth),
         #[prost(message, tag = "2")]
         SessionRequest(super::SessionRequest),
-        #[prost(message, tag = "3")]
-        TrafficCheckpoint(super::TrafficCheckpoint),
         #[prost(message, tag = "4")]
         SessionEnd(super::SessionEnd),
         #[prost(message, tag = "5")]
@@ -31,8 +29,6 @@ pub mod client_message {
         ListCountries(super::ListCountriesRequest),
         #[prost(message, tag = "11")]
         RegisterCommitment(super::RegisterCommitmentRequest),
-        #[prost(message, tag = "12")]
-        RenewSession(super::RenewSessionRequest),
         #[prost(message, tag = "15")]
         ListNodes(super::ListNodesRequest),
         #[prost(message, tag = "16")]
@@ -105,9 +101,8 @@ pub struct SessionRequest {
     /// "RU"|"CN"|"IR"|"default" — request a specific cover preset
     #[prost(string, tag = "4")]
     pub region_hint: ::prost::alloc::string::String,
-    /// Ed25519 public key that signs this session's TrafficCheckpoints, and its
-    /// signed SessionEnd and RenewSessionRequest. Must be freshly generated per
-    /// session.
+    /// Ed25519 public key that signs this session's SessionEnd, so the session
+    /// can be ended over any stream. Must be freshly generated per session.
     #[prost(bytes = "vec", tag = "7")]
     pub checkpoint_public_key: ::prost::alloc::vec::Vec<u8>,
     /// Set when the client reaches this node through another proxy rather than
@@ -137,10 +132,9 @@ pub struct SessionRequest {
     /// picked every node could steer its clients onto nodes it works with.
     #[prost(uint64, tag = "11")]
     pub node_star_id: u64,
-    /// A session opened on a right (internal/settlement) instead of a wallet
-    /// sign-in. The right is the day's slot; the signature proves the sender
-    /// holds its key. Set, the stream needs no other credential, and checkpoints
-    /// are LedgerPing rather than TrafficCheckpoint.
+    /// The right the session opens on (internal/settlement): the day's slot, and
+    /// the signature proving the sender holds its key. Required; the stream needs
+    /// no other credential, and the session is kept by LedgerPing.
     #[prost(message, optional, tag = "12")]
     pub ledger: ::core::option::Option<LedgerAccess>,
 }
@@ -163,38 +157,11 @@ pub struct LedgerAccess {
     #[prost(bytes = "vec", tag = "3")]
     pub signature: ::prost::alloc::vec::Vec<u8>,
 }
-/// TrafficCheckpoint reports cumulative session traffic, signed by the client.
-/// Nodes collect these for reward claims.
-///
-/// The signing scheme follows how the session was opened:
-/// • with SessionRequest.checkpoint_public_key — 64-byte Ed25519 over
-/// keccak256(payload) by that key;
-/// • without one — 65-byte secp256k1 ECDSA over the same digest by the
-/// wallet key.
-///
-/// A session opened on a journal right reports with LedgerPing instead.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct TrafficCheckpoint {
-    #[prost(string, tag = "1")]
-    pub session_uuid: ::prost::alloc::string::String,
-    #[prost(int64, tag = "2")]
-    pub bytes_uploaded: i64,
-    #[prost(int64, tag = "3")]
-    pub bytes_downloaded: i64,
-    /// Unix timestamp
-    #[prost(int64, tag = "4")]
-    pub timestamp: i64,
-    /// secp256k1 or Ed25519, per the scheme above
-    #[prost(bytes = "vec", tag = "5")]
-    pub signature: ::prost::alloc::vec::Vec<u8>,
-    /// Current session nonce (rotated per checkpoint)
-    #[prost(bytes = "vec", tag = "6")]
-    pub nonce: ::prost::alloc::vec::Vec<u8>,
-}
 /// SessionEnd notifies CP that client is ending session.
 ///
-/// A session is ended by its wallet's stream, or by its own key: `signature`
-/// is the session's Ed25519 checkpoint key over
+/// A session is ended by the stream that opened it, or by its own key:
+/// `signature` is the Ed25519 key named in SessionRequest.checkpoint_public_key
+/// over
 ///
 /// keccak256("singula-end-v1" ‖ session_uuid (36 ASCII bytes)
 /// ‖ final_bytes_uploaded (u64 BE) ‖ final_bytes_downloaded (u64 BE)
@@ -225,7 +192,7 @@ pub struct Pong {
 pub struct ControlPlaneMessage {
     #[prost(
         oneof = "control_plane_message::Message",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 17, 18, 19, 20, 21, 22, 23, 24"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24"
     )]
     pub message: ::core::option::Option<control_plane_message::Message>,
 }
@@ -249,16 +216,12 @@ pub mod control_plane_message {
         ActivationResult(super::ActivationResult),
         #[prost(message, tag = "8")]
         NetworkInfo(super::NetworkInfo),
-        #[prost(message, tag = "9")]
-        NonceUpdate(super::NonceUpdate),
         #[prost(message, tag = "10")]
         MintResult(super::MintResult),
         #[prost(message, tag = "12")]
         ListCountriesResponse(super::ListCountriesResponse),
         #[prost(message, tag = "13")]
         RegisterCommitmentResult(super::RegisterCommitmentResult),
-        #[prost(message, tag = "14")]
-        RenewSessionResult(super::RenewSessionResult),
         #[prost(message, tag = "17")]
         ListNodesResult(super::ListNodesResult),
         #[prost(message, tag = "18")]
@@ -286,15 +249,6 @@ pub struct SessionEndResult {
     pub success: bool,
     #[prost(string, tag = "3")]
     pub error_message: ::prost::alloc::string::String,
-}
-/// NonceUpdate is pushed to the client after each accepted TrafficCheckpoint.
-/// The client MUST use next_nonce in its following checkpoint.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct NonceUpdate {
-    #[prost(string, tag = "1")]
-    pub session_uuid: ::prost::alloc::string::String,
-    #[prost(bytes = "vec", tag = "2")]
-    pub next_nonce: ::prost::alloc::vec::Vec<u8>,
 }
 /// AuthResult is sent after ClientAuth.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -364,28 +318,12 @@ pub struct SessionCredentials {
     /// Session expiry (Unix timestamp)
     #[prost(int64, tag = "9")]
     pub expires_at: i64,
-    /// Traffic checkpoint challenge nonce (client must include in first TrafficCheckpoint)
-    #[prost(bytes = "vec", tag = "10")]
-    pub challenge_nonce: ::prost::alloc::vec::Vec<u8>,
     /// How this session's node reaches the internet.
     ///
     /// Reported from what the node observed rather than from its configuration,
     /// so a failed WARP registration is reported as direct. Self-reported.
     #[prost(enumeration = "EgressMode", tag = "11")]
     pub egress_mode: i32,
-    /// Which Control Plane this session's checkpoints must go to, as a Star id.
-    ///
-    /// Zero, and the answer is "the one you are talking to" — the ordinary case.
-    /// It is set when the node serving you belongs to another operator: that
-    /// Control Plane generated your challenge nonce and holds the node's stream,
-    /// so it is the only party that can turn your reports into payment for the
-    /// node. Reporting to anyone else means the node works for nothing.
-    ///
-    /// Resolve the address yourself from CPEndpointRegistry rather than asking
-    /// for it — a Star id names a party the chain can vouch for, an address does
-    /// not.
-    #[prost(uint64, tag = "12")]
-    pub report_to_star_id: u64,
     /// The node's on-chain signer key over this session's key exchange; see
     /// SessionReady.signer_signature in node.proto for the exact digest. Recover
     /// the address and compare it with StarRegistry.getSigner for the node: it
@@ -795,58 +733,6 @@ pub struct ListCountriesResponse {
     #[prost(message, repeated, tag = "2")]
     pub countries: ::prost::alloc::vec::Vec<CountryEntry>,
 }
-/// RenewSessionRequest asks to extend a session that is about to expire.
-///
-/// A session is issued for a fixed stretch and then ends. Renewal is how a
-/// client that is still entitled carries on without the tunnel dropping — and,
-/// more to the point, how one that has stopped being entitled is noticed. The
-/// subscription is checked again here, so a lapsed one stops working within a
-/// renewal period rather than whenever its last session happened to run out.
-///
-/// Send it before expiry, not after: once the session is gone the node has
-/// already removed the credentials and there is nothing left to extend.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct RenewSessionRequest {
-    #[prost(string, tag = "1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub session_uuid: ::prost::alloc::string::String,
-    /// Proof that the sender holds the session, so renewal works over any stream.
-    ///
-    /// An Ed25519 signature by the session's checkpoint key — the key named in
-    /// SessionRequest.checkpoint_public_key, the same one that signs
-    /// TrafficCheckpoint — over
-    ///
-    /// keccak256("singula-renew-v1" ‖ session_uuid ‖ 0x00 ‖ request_id ‖ timestamp)
-    ///
-    /// with session_uuid and request_id as UTF-8 bytes, a single zero byte
-    /// between them, and timestamp as 8 bytes big-endian. The prefix keeps a checkpoint signature from being accepted
-    /// as a renewal and the other way round.
-    ///
-    /// Without it, the renewal is accepted only on the stream that opened the
-    /// session.
-    #[prost(bytes = "vec", tag = "5")]
-    pub signature: ::prost::alloc::vec::Vec<u8>,
-    /// Unix seconds at signing. Refused when more than five minutes away from
-    /// the Control Plane's clock.
-    #[prost(int64, tag = "6")]
-    pub timestamp: i64,
-}
-/// RenewSessionResult answers RenewSessionRequest.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct RenewSessionResult {
-    #[prost(string, tag = "1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub session_uuid: ::prost::alloc::string::String,
-    #[prost(bool, tag = "3")]
-    pub success: bool,
-    /// new expiry, Unix seconds, when success is true
-    #[prost(int64, tag = "4")]
-    pub expires_at: i64,
-    #[prost(string, tag = "5")]
-    pub error_message: ::prost::alloc::string::String,
-}
 /// ListNodesRequest asks which nodes this Control Plane can serve right now.
 ///
 /// Open to any stream. Node identity is on chain already, and what is added
@@ -1168,11 +1054,15 @@ pub mod client_service_client {
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
     /// ClientService is the interface between client applications and a Control
-    /// Plane: authentication, session establishment, traffic reporting, and gasless
-    /// relaying of on-chain transactions.
+    /// Plane: sessions on the shared journal's rights, and gasless relaying of
+    /// on-chain transactions.
     ///
-    /// Authentication is by wallet signature. There are no API keys and no
-    /// registration step.
+    /// A session opens on a right (SessionRequest.ledger) and needs no other
+    /// credential: the stream that carries it never says who the client is. A
+    /// wallet signs in (ClientAuth) only to have the Control Plane relay its own
+    /// transactions — minting, activating, adding slots, registering a
+    /// commitment, the test faucet — and to list countries. A stream that signed
+    /// in cannot open a session on a right, since that would tie the two together.
     ///
     /// Three operations require no signature, because a caller needs them before a
     /// wallet exists:
@@ -1181,9 +1071,6 @@ pub mod client_service_client {
     /// • AdminService.GetHealth      — which Control Planes are reachable.
     /// • AdminService.ListNodes      — Star identity and liveness. Node network
     /// addresses are not included; see admin.proto.
-    ///
-    /// Every other operation on this stream is authorised individually, against the
-    /// entitlement that operation requires.
     #[derive(Debug, Clone)]
     pub struct ClientServiceClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -1254,8 +1141,8 @@ pub mod client_service_client {
             self
         }
         /// Connect establishes a bidirectional stream for real-time communication.
-        /// Client sends: authentication, session requests, traffic checkpoints
-        /// CP sends: session credentials, status updates, errors
+        /// Client sends: sign-in, session requests, pings, relay requests.
+        /// CP sends: session credentials, acknowledgements, status updates, errors.
         pub async fn connect(
             &mut self,
             request: impl tonic::IntoStreamingRequest<Message = super::ClientMessage>,

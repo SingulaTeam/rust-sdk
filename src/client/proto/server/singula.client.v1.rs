@@ -22,8 +22,8 @@ pub mod client_service_server {
             + std::marker::Send
             + 'static;
         /// Connect establishes a bidirectional stream for real-time communication.
-        /// Client sends: authentication, session requests, traffic checkpoints
-        /// CP sends: session credentials, status updates, errors
+        /// Client sends: sign-in, session requests, pings, relay requests.
+        /// CP sends: session credentials, acknowledgements, status updates, errors.
         async fn connect(
             &self,
             request: tonic::Request<
@@ -32,11 +32,15 @@ pub mod client_service_server {
         ) -> std::result::Result<tonic::Response<Self::ConnectStream>, tonic::Status>;
     }
     /// ClientService is the interface between client applications and a Control
-    /// Plane: authentication, session establishment, traffic reporting, and gasless
-    /// relaying of on-chain transactions.
+    /// Plane: sessions on the shared journal's rights, and gasless relaying of
+    /// on-chain transactions.
     ///
-    /// Authentication is by wallet signature. There are no API keys and no
-    /// registration step.
+    /// A session opens on a right (SessionRequest.ledger) and needs no other
+    /// credential: the stream that carries it never says who the client is. A
+    /// wallet signs in (ClientAuth) only to have the Control Plane relay its own
+    /// transactions — minting, activating, adding slots, registering a
+    /// commitment, the test faucet — and to list countries. A stream that signed
+    /// in cannot open a session on a right, since that would tie the two together.
     ///
     /// Three operations require no signature, because a caller needs them before a
     /// wallet exists:
@@ -45,9 +49,6 @@ pub mod client_service_server {
     /// • AdminService.GetHealth      — which Control Planes are reachable.
     /// • AdminService.ListNodes      — Star identity and liveness. Node network
     /// addresses are not included; see admin.proto.
-    ///
-    /// Every other operation on this stream is authorised individually, against the
-    /// entitlement that operation requires.
     #[derive(Debug)]
     pub struct ClientServiceServer<T> {
         inner: Arc<T>,

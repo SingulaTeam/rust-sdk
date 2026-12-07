@@ -6,6 +6,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- `serde_json` 1.0.154 → 1.0.157 (RUSTSEC-2026-0649).
+
+### Changed
+
+- `proto/client.proto` matches the Control Plane's again. The messages of
+  wallet sessions (`TrafficCheckpoint`, `NonceUpdate`,
+  `RenewSessionRequest`, `RenewSessionResult`) and the `challenge_nonce` and
+  `report_to_star_id` fields of `SessionCredentials` are gone from the
+  generated code; their field numbers are reserved. Nothing in the SDK sent
+  or read them.
+
 ## [0.3.0] - 2026-12-07
 
 The shared journal now settles through the `JournalSettlement` contract,
