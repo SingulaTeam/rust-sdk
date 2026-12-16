@@ -64,6 +64,8 @@ pub(super) const NODE_ADDRESS: &str = "203.0.113.7";
 
 pub(super) const NFT: &str = "0xA0c2F384345CBc868D25e5Df4f555C6dB2795f85";
 pub(super) const REGISTRY: &str = "0x7Be0A074b56BcD165C22258773811bDf819cD434";
+/// `SubscriberRegistryV2`, which `DirectSettlement` names.
+pub(super) const REGISTRY_V2: &str = "0x8AF47e84AA68daB0deA16Db1Fa4Fa3e64f6B16Fd";
 pub(super) const USDC: &str = "0x87bD133c121E2D2a49E6D620D18fbE51047F6fc4";
 pub(super) const STATION: &str = "0x63ffBD0A2F38cd7093b2887227cA9Ff35D44A469";
 pub(super) const GOVERNOR: &str = "0x6F7E6E000000000000000000000000000000Ab01";
@@ -416,7 +418,7 @@ impl MockCp {
                 && signed_by(
                     w,
                     &TypedData::new(
-                        domain("SingulaSubscriberRegistry", REGISTRY),
+                        domain_v("SingulaSubscriberRegistry", "2", REGISTRY_V2),
                         Message::Register(Register {
                             wallet: alloy(w),
                             tokenId: U256::from(r.token_id),
@@ -746,9 +748,13 @@ fn relayed_to(
 }
 
 pub(super) fn domain(name: &str, contract: &str) -> Eip712Domain {
+    domain_v(name, "1", contract)
+}
+
+pub(super) fn domain_v(name: &str, version: &str, contract: &str) -> Eip712Domain {
     Eip712Domain::new(
         Some(name.to_owned().into()),
-        Some("1".into()),
+        Some(version.to_owned().into()),
         Some(U256::from(CHAIN_ID)),
         Some(alloy(addr(contract))),
         None,
