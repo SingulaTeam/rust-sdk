@@ -6,6 +6,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-16
+
+### Fixed
+
+- `ControlPlaneClient::register_commitment` registers into the registry
+  `DirectSettlement` names (`SubscriberRegistryV2`, signing domain version
+  2), the one rights are proven against. It signed for the previous
+  registry, where an identity joined no tree a right is proven against. Needs
+  a Control Plane that relays to the same registry.
+
 ## [0.5.0] - 2026-12-15
 
 Sessions settle directly on chain, five minutes at a time, through the
@@ -433,7 +443,8 @@ The first release: the whole client side of the protocol.
 - `Subscription::starts_at`: subscriptions stack, and one activated while
   another still runs starts where it ends.
 
-[Unreleased]: https://github.com/SingulaTeam/rust-sdk/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/SingulaTeam/rust-sdk/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/SingulaTeam/rust-sdk/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/SingulaTeam/rust-sdk/compare/v0.3.0...v0.3.1

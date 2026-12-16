@@ -49,7 +49,8 @@ pub struct Deployment {
 pub struct Contracts {
     /// Stars: owners, signer keys and roles.
     pub star_registry: Option<Address>,
-    /// The anonymity set: subscribers' identity commitments, in order.
+    /// The previous anonymity set. Rights are proven against, and identities
+    /// registered into, the registry `DirectSettlement` names instead.
     pub subscriber_registry: Option<Address>,
     /// Commitments to the keys Control Planes issued per-window permissions
     /// under, before the journal replaced them.

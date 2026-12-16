@@ -12,9 +12,10 @@ use super::{
     Vote, WalletAuth,
 };
 use crate::chain::contracts::{
-    IEip712, IGasStation, IProtocolGovernor, ISingulaProtocol, IStarRegistry, ISubscriptionNFT,
+    IDirectSettlement, IEip712, IGasStation, IJournalSettlement, IProtocolGovernor,
+    ISingulaProtocol, IStarRegistry, ISubscriptionNFT,
 };
-use crate::chain::testing::MockRpc;
+use crate::chain::testing::{JOURNAL_SETTLEMENT, MockRpc};
 use crate::chain::{Chain, Network, Payment, TokenId, TxHash, fee_ceiling};
 use crate::id::{Address, Epoch};
 use crate::journal::{AnonRight, JournalParams, Nullifier, Right, RightKey, TagKey};
@@ -22,6 +23,58 @@ use crate::zk::Identity;
 
 /// The gas fee `GasStation` quotes in these tests, whatever the operation.
 const GAS_FEE: u64 = 10u64.pow(17);
+
+/// `DirectSettlement`, as far as registering an identity reads it: the
+/// registry it names is `SubscriberRegistryV2`, whose domain is version 2.
+fn answer_direct_settlement(rpc: &mut MockRpc, wallet: Address) {
+    let direct = Address([0xd1; 20]);
+    let registry = addr(testing::REGISTRY_V2);
+    rpc.answer(
+        JOURNAL_SETTLEMENT,
+        &IJournalSettlement::directCall {},
+        &alloy(direct),
+    );
+    rpc.answer(
+        JOURNAL_SETTLEMENT,
+        &IJournalSettlement::switchWindowCall {},
+        &197u64,
+    );
+    rpc.answer(
+        direct,
+        &IDirectSettlement::subscribersCall {},
+        &alloy(registry),
+    );
+    rpc.answer(
+        direct,
+        &IDirectSettlement::clockCall {},
+        &alloy(Address([0xd3; 20])),
+    );
+    rpc.answer(
+        direct,
+        &IDirectSettlement::verifiersCall {},
+        &alloy(Address([0xd4; 20])),
+    );
+    rpc.answer(
+        registry,
+        &IEip712::eip712DomainCall {},
+        &IEip712::eip712DomainReturn {
+            fields: FixedBytes([0x0f]),
+            name: "SingulaSubscriberRegistry".into(),
+            version: "2".into(),
+            chainId: U256::from(testing::CHAIN_ID),
+            verifyingContract: alloy(registry),
+            salt: FixedBytes::ZERO,
+            extensions: Vec::new(),
+        },
+    );
+    rpc.answer(
+        registry,
+        &IEip712::noncesCall {
+            owner: alloy(wallet),
+        },
+        &U256::ZERO,
+    );
+}
 
 /// A Control Plane, and a chain that knows about it, its node and `wallet`.
 async fn setup(wallet: Address) -> (MockCp, ControlPlaneClient, Chain<MockRpc>) {
@@ -79,6 +132,7 @@ async fn setup_rpc(wallet: Address) -> (MockCp, ControlPlaneClient, MockRpc) {
             &U256::ZERO,
         );
     }
+    answer_direct_settlement(&mut rpc, wallet);
     let nft = addr(testing::NFT);
     rpc.answer(
         nft,

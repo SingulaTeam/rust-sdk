@@ -65,6 +65,9 @@ impl ControlPlaneClient {
     /// Adds `commitment` — the wallet's anonymous identity — to the
     /// anonymity set, against the wallet's active subscription `token`.
     ///
+    /// The set is the registry `DirectSettlement` names, the one rights are
+    /// proven against.
+    ///
     /// # Errors
     ///
     /// Returns [`ClientError::Mismatch`] if `auth` is not `wallet`'s,
@@ -80,8 +83,8 @@ impl ControlPlaneClient {
     ) -> Result<TxHash, ClientError> {
         let owner = signer(wallet, auth)?;
         let registry = contract(
-            chain.deployment().contracts.subscriber_registry,
-            "SubscriberRegistry",
+            chain.direct_settlement().await?.map(|d| d.subscribers),
+            "SubscriberRegistryV2",
         )?;
         let deadline = deadline()?;
         let intent = TypedData::new(
