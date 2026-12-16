@@ -713,11 +713,12 @@ message LedgerSessionStatusRequest {
 // open, and if it closed, why — so the client can reopen at once, move to
 // another CP, or pick another node.
 //
-// reason, when closed: "no_pings", "right_ended", "overlap" (closed by a
-// CP); "node_not_growing" (the node's
-// watchdog), "shared_credentials" (the node saw its credentials used from
-// several places), "expired" or "terminated" (closed by the node). Empty with
-// state UNKNOWN when this CP never held it.
+// reason, when closed: "no_pings" or "right_ended" (closed by a CP);
+// "node_not_growing" (the node's watchdog), "shared_credentials" (the node
+// saw its credentials used from more places than the network allows),
+// "traffic_limit" (the session kept over the network's sustained rate for
+// longer than it allows), "expired" or "terminated" (closed by the node).
+// Empty with state UNKNOWN when this CP never held it.
 message LedgerSessionStatus {
   string request_id = 1;
   string session_uuid = 2;

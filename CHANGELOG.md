@@ -76,6 +76,9 @@ release speaks only to Control Planes that settle directly.
   downloaded once, checked against the hash the chain names, and kept.
 - The subscriber tree is kept in the `Store` and grown only by the leaves
   added since.
+- `Singula::slots`: how many of a wallet's slots can carry a session now.
+- `CloseReason::TrafficLimit`: a node closes a session that keeps over the
+  network's sustained rate for longer than it allows.
 
 ### Changed
 

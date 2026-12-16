@@ -552,18 +552,13 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         wallet: &W,
         options: ConnectOptions,
     ) -> Result<Connection, ClientError> {
-        let window = self
-            .window_at(self.now(), Duration::ZERO)
-            .ok_or(ClientError::Mismatch("the protocol has not started"))?;
-        let settlement = self.settlement(window).await?;
-        let (slots, exhausted): (_, fn() -> ClientError) = match options.access {
-            Access::Anonymous => (self.anon_slots(wallet, &settlement, window).await?, || {
-                ClientError::NotRegistered
-            }),
-            Access::Wallet => (
-                self.wallet_slots(wallet, &settlement, window).await?,
-                || ClientError::NoWalletSlot,
-            ),
+        let (window, settlement) = self.today().await?;
+        let slots = self
+            .slots_for(wallet, options.access, &settlement, window)
+            .await?;
+        let exhausted: fn() -> ClientError = match options.access {
+            Access::Anonymous => || ClientError::NotRegistered,
+            Access::Wallet => || ClientError::NoWalletSlot,
         };
         let mut candidates = match options.control_plane {
             Some(star) => Candidates::one(self.control_plane(star).await?),
@@ -589,6 +584,44 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         } else {
             ClientError::NoControlPlane
         })
+    }
+
+    /// How many of `wallet`'s slots can carry a session with `access` now:
+    /// how many sessions it can hold at once, this device's and others'.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::NotRegistered`] or [`ClientError::NoWalletSlot`]
+    /// as [`connect`](Self::connect) would, and any error reading the chain.
+    pub async fn slots<W: Wallet>(&self, wallet: &W, access: Access) -> Result<usize, ClientError> {
+        let (window, settlement) = self.today().await?;
+        Ok(self
+            .slots_for(wallet, access, &settlement, window)
+            .await?
+            .len())
+    }
+
+    /// The window now, and the settlement that settles it.
+    async fn today(&self) -> Result<(Epoch, DirectSettlement), ClientError> {
+        let window = self
+            .window_at(self.now(), Duration::ZERO)
+            .ok_or(ClientError::Mismatch("the protocol has not started"))?;
+        Ok((window, self.settlement(window).await?))
+    }
+
+    /// The slots of `wallet` that can carry a session with `access` on
+    /// `window`.
+    async fn slots_for<W: Wallet>(
+        &self,
+        wallet: &W,
+        access: Access,
+        settlement: &DirectSettlement,
+        window: Epoch,
+    ) -> Result<Vec<Slot>, ClientError> {
+        match access {
+            Access::Anonymous => self.anon_slots(wallet, settlement, window).await,
+            Access::Wallet => self.wallet_slots(wallet, settlement, window).await,
+        }
     }
 
     /// Opens a session at `attempt`'s Control Plane on one of `slots`.

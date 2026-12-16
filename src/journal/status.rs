@@ -5,10 +5,11 @@ use std::fmt;
 /// Why the network closed a session on a right.
 ///
 /// A Control Plane closes one whose pings stopped; a node closes one its
-/// Control Plane told it to, one it got no new acknowledged receipt for, or
-/// one whose credentials it saw used from several places. Every Control
-/// Plane learns the reason, so a client whose tunnel dropped can ask any of
-/// them.
+/// Control Plane told it to, one it got no new acknowledged receipt for, one
+/// whose credentials it saw used from more places than the network allows,
+/// or one that kept over the network's sustained rate for too long. Every
+/// Control Plane learns the reason, so a client whose tunnel dropped can ask
+/// any of them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CloseReason {
@@ -19,8 +20,13 @@ pub enum CloseReason {
     /// The node got no new acknowledged receipt for the session for too
     /// long.
     NodeNotGrowing,
-    /// The node saw the session's credentials used from several places.
+    /// The node saw the session's credentials used from more places than
+    /// the network allows.
     SharedCredentials,
+    /// The session kept over the network's sustained rate for longer than
+    /// it allows. A session opened at once on another node meets the same
+    /// limit.
+    TrafficLimit,
     /// The session reached the end of its lifetime on the node.
     Expired,
     /// The node ended it for another reason, or was told to.
@@ -39,6 +45,7 @@ impl CloseReason {
             "right_ended" => Self::RightEnded,
             "node_not_growing" => Self::NodeNotGrowing,
             "shared_credentials" => Self::SharedCredentials,
+            "traffic_limit" => Self::TrafficLimit,
             "expired" => Self::Expired,
             "terminated" => Self::Terminated,
             other => Self::Other(other.to_owned()),
@@ -53,6 +60,7 @@ impl CloseReason {
             Self::RightEnded => "right_ended",
             Self::NodeNotGrowing => "node_not_growing",
             Self::SharedCredentials => "shared_credentials",
+            Self::TrafficLimit => "traffic_limit",
             Self::Expired => "expired",
             Self::Terminated => "terminated",
             Self::Other(name) => name,
@@ -67,7 +75,8 @@ impl fmt::Display for CloseReason {
             Self::NoPings => "no ping was recorded for too long",
             Self::RightEnded => "the day's right ended",
             Self::NodeNotGrowing => "the node got no acknowledged receipt for too long",
-            Self::SharedCredentials => "the session's credentials were used from several places",
+            Self::SharedCredentials => "the session's credentials were used from too many places",
+            Self::TrafficLimit => "the session kept over the network's traffic limit for too long",
             Self::Expired => "the session reached the end of its lifetime",
             Self::Terminated => "the node ended the session",
             Self::Other(name) => name,
@@ -98,6 +107,7 @@ mod tests {
             "right_ended",
             "node_not_growing",
             "shared_credentials",
+            "traffic_limit",
             "expired",
             "terminated",
         ] {
