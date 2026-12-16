@@ -9,9 +9,10 @@
 //!    node, admitted by the day's right of one of the subscription's slots
 //!    ([`SessionRequest::on_right`]). The node's answer is checked against
 //!    its signer key on chain and decrypted.
-//! 3. [`ping`](ControlPlaneClient::ping) — while the session runs, its
-//!    seconds so far, answered with the session's Control Plane's
-//!    acknowledgement, checked against its signer on chain.
+//! 3. [`ping`](ControlPlaneClient::ping) — while the session runs, the
+//!    tags of its five-minute blocks so far, answered with the session's
+//!    Control Plane's acknowledgement of the blocks it saw whole, or none.
+//!    The acknowledgement is checked against its signer on chain.
 //! 4. [`session_status`](ControlPlaneClient::session_status) — why a session
 //!    closed, from any Control Plane.
 //!
@@ -20,7 +21,7 @@
 //! calls, so nothing breaks when the network underneath changes — when a
 //! tunnel comes up and the next call travels through it. A session outlives
 //! the call that opened it, known to the Control Plane by its right and its
-//! own key rather than by a connection.
+//! pings rather than by a connection.
 //!
 //! Anything a decision rests on — which Control Planes exist and with which
 //! keys, who runs a node, which tree a right is proved against — is read
@@ -40,6 +41,7 @@ mod records;
 mod relay;
 mod rights;
 mod session;
+mod slots;
 pub mod store;
 #[cfg(test)]
 mod testing;
@@ -62,11 +64,13 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 pub use account::{Health, NetworkInfo, SubscriptionInfo};
 pub use auth::{SIGN_IN_LIFETIME, WalletAuth, WalletAuthError};
 pub use connect::{Access, ConnectOptions, Singula};
-pub use connection::{Connection, EndReason, Event, Timing, TrafficMeter};
+pub use connection::{Connection, EndReason, Event, Timing};
 pub use governance::{GovernanceAction, Participant, Vote};
+pub use journal::PingRequest;
 pub use nodes::{CountryNodes, NodeCandidate};
 pub use relay::{Activated, MAX_SLOTS, Minted, RELAY_DEADLINE};
-pub use session::{Egress, Session, SessionRequest, Traffic};
+pub use rights::PROVING_KEYS;
+pub use session::{Egress, Session, SessionRequest};
 pub use time::{SystemTime, TimeSource};
 pub use tunnel::{Cover, TunnelSettings};
 
@@ -359,6 +363,12 @@ pub enum ClientError {
     /// A membership proof could not be made.
     #[error(transparent)]
     Prove(#[from] crate::zk::ProveError),
+    /// The proving key the window's rights verify under is not bundled, not
+    /// kept, and could not be downloaded, or what was downloaded is not the
+    /// key the chain names. See
+    /// [`Singula::with_proving_keys`] for where keys come from.
+    #[error("the window's proving key could not be had: {0}")]
+    ProvingKey(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The subscriber's identity is not in the anonymity set — the
     /// subscription was activated without it, or the registration has not
     /// reached the chain yet — or no slot of it is a member for the whole

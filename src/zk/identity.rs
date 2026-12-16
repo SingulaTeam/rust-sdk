@@ -12,7 +12,7 @@ use super::baby_jubjub::BabyJubjub;
 use super::blake512::blake512;
 use super::field::{FieldElement, Poseidon2};
 use crate::id::Epoch;
-use crate::journal::{JournalParams, RightKey};
+use crate::journal::{JournalParams, RightKey, TagKey};
 use ark_ec::twisted_edwards::TECurveConfig as _;
 
 /// A Semaphore identity, derived from a wallet signature so the same wallet
@@ -177,6 +177,26 @@ impl Identity {
     /// The derivation's input is the 32 bytes the secret's hex spells.
     #[must_use]
     pub fn right_key(&self, params: JournalParams, window: Epoch) -> RightKey {
+        RightKey::derive(&self.slot_secret(), params, window)
+    }
+
+    /// The [`TagKey`] of this identity's anonymous right for `window`: a new
+    /// one every day. Every device holding the identity derives the same one.
+    #[must_use]
+    pub fn tag_key(&self, params: JournalParams, window: Epoch) -> TagKey {
+        TagKey::for_window(&self.slot_secret(), params, window)
+    }
+
+    /// The [`TagKey`] of a wallet's grant of slot `slot` of Orbit `token`,
+    /// shared by every window and every device of the grant; call it on that
+    /// slot's identity, [`for_slot`](Self::for_slot).
+    #[must_use]
+    pub fn grant_tag_key(&self, params: JournalParams, token: u64, slot: u32) -> TagKey {
+        TagKey::for_grant(&self.slot_secret(), params, token, slot)
+    }
+
+    /// The 32 bytes the secret's hex spells: what the slot's keys derive from.
+    fn slot_secret(&self) -> Zeroizing<[u8; 32]> {
         let mut bytes = Zeroizing::new([0u8; 32]);
         // The secret is "0x" and 64 lowercase hex digits, checked on the way in.
         for (i, pair) in self.secret.as_bytes()[2..].chunks_exact(2).enumerate() {
@@ -186,7 +206,7 @@ impl Identity {
             };
             bytes[i] = nibble(pair[0]) << 4 | nibble(pair[1]);
         }
-        RightKey::derive(&bytes, params, window)
+        bytes
     }
 
     /// The scalar the circuit takes as its `secret` input.
@@ -258,6 +278,33 @@ mod tests {
         assert_eq!(
             identity.for_slot(4).commitment().to_string(),
             "21714642876634693321221689292305027903869427084713727062256826469565102761830"
+        );
+    }
+
+    #[test]
+    fn derives_the_slot_keys_from_the_secrets_bytes() {
+        let identity = Identity::from_secret(SECRET).expect("a valid secret");
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(&hex::decode(&SECRET[2..]).expect("hex"));
+        let params = JournalParams::new(421_614, crate::Address([1; 20]), crate::Address([2; 20]));
+        let window = Epoch(170);
+
+        assert_eq!(
+            identity.right_key(params, window).public_key(),
+            RightKey::derive(&bytes, params, window).public_key()
+        );
+        assert_eq!(
+            identity.tag_key(params, window).commit(),
+            TagKey::for_window(&bytes, params, window).commit()
+        );
+        assert_eq!(
+            identity.grant_tag_key(params, 42, 3).commit(),
+            TagKey::for_grant(&bytes, params, 42, 3).commit()
+        );
+        // Each slot has its own.
+        assert_ne!(
+            identity.for_slot(1).tag_key(params, window).commit(),
+            identity.tag_key(params, window).commit()
         );
     }
 

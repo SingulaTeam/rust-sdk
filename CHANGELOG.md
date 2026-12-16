@@ -6,6 +6,96 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
+Sessions settle directly on chain, five minutes at a time, through the
+`DirectSettlement` contract that `JournalSettlement` names. A session pings
+the tags of its five-minute blocks; its Control Plane acknowledges each block
+it saw whole, and every block pinged over is paid, whether traffic flowed or
+not. Rights are proved with the SingulaRight circuit against a subscriber tree
+whose leaves carry each slot's term. The day records, the Semaphore circuit,
+traffic counts and signed session ends of earlier releases are gone: this
+release speaks only to Control Planes that settle directly.
+
+### Breaking
+
+- Right keys are P-256 (scheme 2): `journal::RightKey` signs with `s` in the
+  lower half of the order, and `journal::PublicKey` replaces
+  `RightPublicKey`. `KeyScheme`, `RightPublicKey` and `RightSignature` are
+  gone.
+- Records: anonymous right kind 9 (`window ‖ nullifier ‖ root ‖ x ‖ y ‖
+  tagCommit ‖ proof`), wallet right 10 (the Orbit owner's grant, with the
+  slot's tag commitment), ping 11 (the tags of the session's blocks and a
+  time hash) and acknowledgement 12 (the tags acknowledged). `Ping` names no
+  session and counts no seconds; `Ack` carries `acked` in place of `total`.
+- A wallet right is a grant: `TypedData::wallet_grant` replaces
+  `TypedData::wallet_key`, and the grant reaches the end of the Orbit's term.
+  Delegations kept by an earlier release are not read; the wallet signs once
+  more per slot.
+- `zk::Prover` proves a right with the SingulaRight circuit (trees of depth
+  32) from a `Claim` and the slot's `Term`, and loads the bundled proving key
+  (`Prover::new`) or another the chain names (`Prover::with_key`).
+  `Identity::right_key` returns a P-256 key. `AccessProof` and the Semaphore
+  circuit are gone.
+- `chain`: `ChainHistory`, `subscriber_commitments`, `subscriber_group`,
+  `circuit_version` and `ChainError::History` are gone, and with them the
+  journal's `History`, `HistoryError`, `Event`, `WindowTree`, `TreeMembers`
+  and `WalletSlot`.
+- `client::Singula::new` takes the chain and the store; the prover is made
+  when a right needs one. `connect` takes no traffic meter, and
+  `TrafficMeter` and `Traffic` are gone. `Singula::identities` is gone.
+- `SessionRequest::on_right` takes the right, its key and the journal's
+  parameters, and the session needs no other key: `end_session` is gone, and
+  a session ends when its pings stop.
+- `ControlPlaneClient::ping` takes a `PingRequest`: the signed ping, its
+  time, the session, and the right's tag key and right when they travel.
+- `Event::Acknowledged` carries the blocks acknowledged so far and the
+  acknowledgement. `Timing` has `ping_every` only, the most between pings;
+  a connection pings every third of the network's block gap.
+- `SessionStatus::Open` carries nothing. `CloseReason::Idle`,
+  `CloseReason::PingsNotGrowing` and `CloseReason::Overlap` are gone: a
+  Control Plane no longer closes a session for its traffic, and another
+  device's session on the same slot stops this one's acknowledgements
+  instead of closing it.
+- The crate root's `CheckpointKey`, `Ending` and their signatures are gone.
+- `proto/client.proto`: `SessionEnd`, `SessionEndResult`,
+  `SessionRequest.checkpoint_public_key`, `LedgerPing.bytes_up` and
+  `bytes_down`, and `LedgerSessionStatus.total` and `last` are gone; their
+  field numbers are reserved.
+
+### Added
+
+- `journal::TagKey` and `Tags`, `BLOCK_SECONDS` and `BLOCKS`.
+- `zk::Claim`, `Term`, `ZkeyError` and `Prover::key_hash`.
+- `chain::DirectSettlement`, `Registration`, `SubscriberLeaves`,
+  `BLOCK_GAP_DEFAULT`, and `Chain::direct_settlement`, `window_end`,
+  `proving_key_hash`, `block_gap`, `subscriber_leaves` and `registrations`.
+- `Identity::tag_key` and `grant_tag_key`.
+- `client::PROVING_KEYS`, `Singula::with_proving_keys` and
+  `ClientError::ProvingKey`: a proving key the crate does not carry is
+  downloaded once, checked against the hash the chain names, and kept.
+- The subscriber tree is kept in the `Store` and grown only by the leaves
+  added since.
+
+### Changed
+
+- A session that ends with its blocks unacknowledged
+  (`EndReason::Unacknowledged`, or `CloseReason::NodeNotGrowing`) marks its
+  slot busy for the day, so the next connection tries the other slots
+  first: another device's session on the slot stops this one's
+  acknowledgements rather than closing it.
+
+### Fixed
+
+- A node that says why it refused a request only in the error's data —
+  "invalid params" with "Block range too large" beside it — had its log
+  queries fail instead of asked again over less: `RpcError::Node` now
+  carries the data's text after the message.
+
+### Removed
+
+- The `ed25519-dalek` dependency.
+
 ## [0.4.0] - 2026-12-07
 
 Right keys are Ed25519, and every key and signature in a record names its
@@ -340,7 +430,8 @@ The first release: the whole client side of the protocol.
 - `Subscription::starts_at`: subscriptions stack, and one activated while
   another still runs starts where it ends.
 
-[Unreleased]: https://github.com/SingulaTeam/rust-sdk/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/SingulaTeam/rust-sdk/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/SingulaTeam/rust-sdk/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.2.3...v0.3.0

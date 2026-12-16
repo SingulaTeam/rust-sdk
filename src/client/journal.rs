@@ -1,28 +1,74 @@
 //! A session on a right, kept by pings.
+//!
+//! A ping carries the tags of the session's five-minute blocks so far, and
+//! goes only to the session's own Control Plane ([`ping`]).
+//!
+//! [`ping`]: ControlPlaneClient::ping
 
 use super::call::{Conversation, Step, exchange, request_id};
 use super::proto::client::client_message::Message as Outbound;
 use super::proto::client::control_plane_message::Message as Inbound;
 use super::proto::client::{self as wire, LedgerSessionState};
-use super::session::Traffic;
 use super::{ClientError, ControlPlaneClient};
 use crate::chain::{Chain, Role, Rpc};
-use crate::id::{SessionId, UnixTime};
-use crate::journal::{Ack, CloseReason, JournalParams, Right, SessionStatus, SignedPing};
+use crate::id::{Address, SessionId, StarId, UnixTime};
+use crate::journal::{Ack, CloseReason, JournalParams, Right, SessionStatus, SignedPing, TagKey};
+
+/// A ping, with what travels beside it to the session's Control Plane and
+/// never reaches the chain.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PingRequest {
+    /// The ping, signed by the right's key.
+    pub ping: SignedPing,
+    /// When it was made: what its time hash hides on chain. The Control
+    /// Plane checks it against its own clock and against the hash.
+    pub time: UnixTime,
+    /// The session it keeps, which ties the Control Plane's receipts to the
+    /// session on its node.
+    pub session: SessionId,
+    /// The right's tag key: with the first ping of each right at this
+    /// Control Plane, which computes the tags itself from it.
+    pub tag_key: Option<TagKey>,
+    /// A new window's right, with the first ping made under it: the
+    /// session carries on across midnight.
+    pub right: Option<Right>,
+}
+
+impl PingRequest {
+    /// `ping`, made at `time`, of `session`.
+    #[must_use]
+    pub fn new(ping: SignedPing, time: UnixTime, session: SessionId) -> Self {
+        Self {
+            ping,
+            time,
+            session,
+            tag_key: None,
+            right: None,
+        }
+    }
+
+    /// With the right's tag key.
+    #[must_use]
+    pub fn with_tag_key(mut self, tag_key: TagKey) -> Self {
+        self.tag_key = Some(tag_key);
+        self
+    }
+
+    /// With the right it is made under.
+    #[must_use]
+    pub fn with_right(mut self, right: Right) -> Self {
+        self.right = Some(right);
+        self
+    }
+}
 
 impl ControlPlaneClient {
-    /// Sends `ping`, with the traffic the session has carried — which the
-    /// Control Plane uses to tell an idle session from a stalled one, and
-    /// which reaches nobody else — and returns its acknowledgement.
-    ///
-    /// Only the Control Plane the ping names, the one its session was opened
-    /// at, acknowledges it; any other takes it and passes it on to the
-    /// journal unacknowledged, and this returns `None`. On time a ping is
-    /// paid without an acknowledgement, so a client whose Control Plane does
-    /// not answer still sends its pings to the others.
-    ///
-    /// `new_right` carries a new day's right into the running session, with
-    /// the first ping made under it: the tunnel stays up across midnight.
+    /// Sends `ping` of a session to its Control Plane — the only one that
+    /// takes it — and returns the acknowledgement
+    /// of the blocks it completed: those the Control Plane held the
+    /// session's pings over whole. `None` when it completed none, which is
+    /// most pings.
     ///
     /// # Errors
     ///
@@ -34,17 +80,20 @@ impl ControlPlaneClient {
         &self,
         chain: &Chain<R>,
         params: JournalParams,
-        ping: &SignedPing,
-        traffic: Traffic,
-        new_right: Option<&Right>,
+        ping: &PingRequest,
     ) -> Result<Option<Ack>, ClientError> {
         let id = request_id();
         let message = Outbound::LedgerPing(wire::LedgerPing {
             request_id: id.to_string(),
-            ping: ping.encode(),
-            bytes_up: traffic.up,
-            bytes_down: traffic.down,
-            right: new_right.map(Right::encode).unwrap_or_default(),
+            ping: ping.ping.encode(),
+            right: ping.right.as_ref().map(Right::encode).unwrap_or_default(),
+            session_uuid: ping.session.to_string(),
+            time: ping.time.0,
+            tag_key: ping
+                .tag_key
+                .as_ref()
+                .map(|k| k.as_bytes().to_vec())
+                .unwrap_or_default(),
         });
         let answer = exchange(
             self,
@@ -59,32 +108,27 @@ impl ControlPlaneClient {
             },
         )
         .await?;
-        // A refusal carries nothing to check: it promises nothing.
-        if !answer.error.is_empty() || (answer.ack.is_empty() && ping.ping.cp == self.star) {
+        if !answer.error.is_empty() {
             return Err(ClientError::Refused {
                 code: 0,
-                message: if answer.error.is_empty() {
-                    "the ping was not acknowledged".to_owned()
-                } else {
-                    answer.error
-                },
+                message: answer.error,
             });
         }
-        if answer.ping_hash != ping.ping.hash(params) {
+        let signed = &ping.ping.ping;
+        if answer.ping_hash != signed.digest(params) {
             return Err(ClientError::Untrusted("the answer is for another ping"));
         }
         if answer.ack.is_empty() {
-            // Another session's Control Plane: it passes the ping on.
             return Ok(None);
         }
         let ack =
             Ack::decode(&answer.ack).ok_or(ClientError::Malformed("an acknowledgement record"))?;
-        if !ack.acknowledges(&ping.ping) || ack.cp != self.star {
+        if !ack.acknowledges(signed) || ack.cp != self.star {
             return Err(ClientError::Untrusted(
                 "the acknowledgement is for another ping",
             ));
         }
-        check_signer(chain, params, &ack).await?;
+        check_signer(chain, ack.cp, ack.signer(params)).await?;
         Ok(Some(ack))
     }
 
@@ -117,10 +161,7 @@ impl ControlPlaneClient {
         )
         .await?;
         Ok(match LedgerSessionState::try_from(answer.state) {
-            Ok(LedgerSessionState::Open) => SessionStatus::Open {
-                total: answer.total,
-                last: (answer.last != 0).then_some(UnixTime(answer.last)),
-            },
+            Ok(LedgerSessionState::Open) => SessionStatus::Open,
             Ok(LedgerSessionState::Closed) => {
                 SessionStatus::Closed(CloseReason::from_wire(&answer.reason))
             }
@@ -129,8 +170,9 @@ impl ControlPlaneClient {
     }
 }
 
-/// Checks `ack` was signed by its Control Plane's signer as `StarRegistry`
-/// records it now, and that the Star holds the Control Plane role.
+/// Checks an acknowledgement `signer` made is Control Plane `cp`'s: its
+/// signer as `StarRegistry` records it now, a Star that holds the Control
+/// Plane role.
 ///
 /// The settlement accepts any signer the Control Plane had during the
 /// window. The current one is what a client can read at once; a Control
@@ -138,10 +180,10 @@ impl ControlPlaneClient {
 /// on, which costs it nothing it is owed.
 async fn check_signer<R: Rpc>(
     chain: &Chain<R>,
-    params: JournalParams,
-    ack: &Ack,
+    cp: StarId,
+    signer: Option<Address>,
 ) -> Result<(), ClientError> {
-    let star = chain.star(ack.cp).await?.ok_or(ClientError::Untrusted(
+    let star = chain.star(cp).await?.ok_or(ClientError::Untrusted(
         "the acknowledging Star is not registered",
     ))?;
     if star.role != Role::ControlPlane {
@@ -149,7 +191,7 @@ async fn check_signer<R: Rpc>(
             "the acknowledging Star is not a Control Plane",
         ));
     }
-    if ack.signer(params) != Some(star.signer) {
+    if signer != Some(star.signer) {
         return Err(ClientError::Untrusted(
             "the acknowledgement is not signed by its Control Plane",
         ));

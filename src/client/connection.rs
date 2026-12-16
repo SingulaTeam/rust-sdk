@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use super::session::{Session, Traffic};
+use super::session::Session;
 use super::{ClientError, TunnelSettings};
 use crate::id::{SessionId, StarId};
 use crate::journal::{Ack, CloseReason};
@@ -14,41 +14,32 @@ use crate::journal::{Ack, CloseReason};
 pub(super) const EVENT_BUFFER: usize = 32;
 
 /// How often a connection pings.
+///
+/// A connection pings every third of the network's block gap, as the
+/// network sets it, or every [`ping_every`](Self::ping_every) if that is
+/// sooner. Every five-minute block the session pinged over whole is paid,
+/// whether traffic flowed or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Timing {
-    /// Between pings, and before the first. Pings are what the node is paid
-    /// for: the seconds after the last one are not counted. Control Planes
-    /// close a session no ping reached in ten minutes.
+    /// The most between pings.
     pub ping_every: Duration,
-    /// Before trying again after a ping its Control Plane did not
-    /// acknowledge: a passing network error should not cost a whole
-    /// interval.
-    pub ping_retry: Duration,
 }
 
-impl Default for Timing {
-    fn default() -> Self {
-        Self {
-            ping_every: Duration::from_secs(5 * 60),
-            ping_retry: Duration::from_secs(30),
-        }
+impl Timing {
+    /// Pings at most `ping_every` apart.
+    #[must_use]
+    pub fn new(ping_every: Duration) -> Self {
+        Self { ping_every }
     }
 }
 
-/// The traffic a session has carried, as the tunnel engine counts it.
-///
-/// The SDK carries no traffic, so it cannot count any: the application
-/// reads the engine's counters for this session's tunnel.
-pub trait TrafficMeter: Send + Sync + 'static {
-    /// Bytes sent and received since the tunnel came up. Cumulative: never
-    /// smaller than an earlier reading.
-    fn traffic(&self) -> Traffic;
-}
-
-impl<F: Fn() -> Traffic + Send + Sync + 'static> TrafficMeter for F {
-    fn traffic(&self) -> Traffic {
-        self()
+impl Default for Timing {
+    /// At the network's pace.
+    fn default() -> Self {
+        Self {
+            ping_every: Duration::from_secs(5 * 60),
+        }
     }
 }
 
@@ -56,17 +47,17 @@ impl<F: Fn() -> Traffic + Send + Sync + 'static> TrafficMeter for F {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Event {
-    /// The session's Control Plane acknowledged a ping: its signer, as
-    /// registered on chain, took on publishing it in time.
+    /// The session's Control Plane acknowledged blocks of the window: its
+    /// signer, as registered on chain, vouches that the session was kept
+    /// over them whole.
     Acknowledged {
-        /// The seconds it counted.
-        total: u64,
+        /// The window's blocks it has acknowledged for the session so far.
+        blocks: u32,
         /// The acknowledgement, checked.
         ack: Ack,
     },
-    /// The session's Control Plane did not acknowledge a ping. The ping
-    /// went to the other Control Planes too, which publish it unacknowledged;
-    /// the next one tries again.
+    /// The session's Control Plane did not take a ping; the next one tries
+    /// again.
     PingFailed {
         /// What went wrong at the session's Control Plane.
         error: ClientError,
@@ -85,13 +76,16 @@ pub enum EndReason {
     /// The application closed it.
     Closed,
     /// The network closed it, for this reason. Show it, and reconnect: a
-    /// new session, on another of the subscription's slots when the reason
-    /// is [`CloseReason::Overlap`].
+    /// new session, which tries the subscription's other slots first when
+    /// the reason is [`CloseReason::NodeNotGrowing`].
     ClosedByNetwork(CloseReason),
     /// Its Control Plane stopped acknowledging its pings, and the node would
-    /// soon have closed it for want of receipts. Reconnect through another
-    /// Control Plane: [`ConnectOptions::avoid`](super::ConnectOptions::avoid)
-    /// this one.
+    /// soon have closed it for want of receipts: another device's session
+    /// on the same slot does this, as does a Control Plane that fails.
+    /// Reconnect: the new session tries the subscription's other slots
+    /// first; if it ends the same way, reconnect through another Control
+    /// Plane — [`ConnectOptions::avoid`](super::ConnectOptions::avoid) this
+    /// one.
     Unacknowledged {
         /// The Control Plane that stopped.
         control_plane: StarId,
@@ -164,8 +158,9 @@ impl Connection {
         self.events.recv().await
     }
 
-    /// Ends the session at its Control Plane, after a last ping so its
-    /// final seconds count.
+    /// Stops pinging and waits for the background task to end. The network
+    /// closes the session once its pings stop; the blocks pinged over whole
+    /// are paid.
     pub async fn close(mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());

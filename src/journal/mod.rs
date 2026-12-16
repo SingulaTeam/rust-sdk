@@ -1,69 +1,92 @@
 //! The journal: what a session on a right signs, what its Control Plane
-//! answers, and the chain history a right is built on.
+//! answers, and what the settlement contract checks and pays.
 //!
 //! A subscriber's slot buys one session at a time, every day. Each day the
 //! client shows that the slot is paid — a [`Right`] — and delegates the day
-//! to a [`RightKey`]. While a session runs, the client signs a [`Ping`]
-//! every few minutes: the session's seconds so far. The session's Control
-//! Plane answers each ping with an [`Ack`], its signer's promise to publish
-//! the ping in time, and hands the same receipt to the session's node. Once a
-//! day the Control Planes post the receipts to the settlement contract, which
-//! pays each node for the seconds its sessions carried.
-//!
-//! The client signs no time. What it checks is the [`Ack`]: signed by the
-//! signer its Control Plane registered on chain, for exactly the ping it
-//! sent. A Control Plane that stops acknowledging is one the node will stop
-//! serving, so the client moves to another.
+//! to a [`RightKey`]. The settlement contract checks the right's proof or
+//! grant, the pings its key signed, and the Control Plane's
+//! acknowledgements, and pays every node for the blocks it carried.
 //!
 //! # Two kinds of right
 //!
-//! - An [`AnonRight`] is a Semaphore proof that the slot is in the subscriber
-//!   tree, at a position of the chain's [`History`]. It names the day and the
-//!   key, and nothing that links it to the subscriber or to another day.
-//! - A [`WalletRight`] is the Orbit owner's EIP-712 signature delegating one
-//!   slot to a device key. It needs no proof and no identity, only a wallet.
+//! - An [`AnonRight`] is a zero-knowledge proof that the slot is in the
+//!   subscriber tree with a term covering the day ([`crate::zk`]). It names
+//!   the day and the key, and nothing that links it to the subscriber or to
+//!   another day.
+//! - A [`WalletRight`] is the Orbit owner's EIP-712 grant of one slot to a
+//!   device key. It needs no proof and no identity, only a wallet.
 //!
 //! A slot is a wallet's only while it has no commitment in the subscriber
 //! registry; once one is registered, the slot is anonymous for good.
 //!
+//! # Blocks and tags
+//!
+//! A window is [`BLOCKS`] blocks of [`BLOCK_SECONDS`] seconds, and a block
+//! is paid whole or not at all. On chain a block goes by its tag: its number
+//! permuted by the right's [`TagKey`], so the chain sees how many blocks a
+//! right used and on which nodes, never when. The client hands the tag key
+//! to the Control Plane its session runs through, which computes the tags
+//! itself and checks each ping's time.
+//!
+//! # A session
+//!
+//! 1. The client shows its [`Right`] for the window and opens a session at a
+//!    Control Plane with a signature by the right's [`RightKey`]
+//!    ([`RightKey::sign_open`]).
+//! 2. Every few seconds it signs a [`Ping`] naming the tags of all the
+//!    session's blocks so far, the current block included, and the time,
+//!    hidden behind [`TagKey::time_hash`]. Pings go only to the session's
+//!    own Control Plane.
+//! 3. The Control Plane answers with an [`Ack`] of the blocks it saw whole,
+//!    signed by its signer; the client checks it against the signer
+//!    registered on chain.
+//!
+//! The client signs no close: the Control Plane closes the session when its
+//! pings stop, or the node does.
+//!
 //! # Security
 //!
-//! A wallet right is public. The settlement publishes every receipt, so
-//! anyone can read which nodes and Control Planes an Orbit used, when, and
-//! for how long. Use it only where that is acceptable; an anonymous right
-//! reveals none of it.
+//! A wallet right is public: anyone can read on chain which nodes an Orbit
+//! used, and for how many blocks. Use it only where that is acceptable; an
+//! anonymous right reveals none of it.
 //!
 //! # Wire formats
 //!
-//! Everything here is encoded and hashed exactly as the Control Planes and
-//! the settlement contract do (`internal/settlement` in singula-star):
-//! fixed-width big-endian integers and 32-byte words, each signed message
-//! behind a tag that names it and its version. The tests check every format
-//! against vectors made by independent implementations.
+//! Every record and digest here is the one the settlement contract checks
+//! and `internal/direct` in singula-star writes, byte for byte: fixed-width
+//! big-endian integers and 32-byte words, each signed message behind a tag
+//! that names it and its version. The tests check them against vectors
+//! computed by the contract.
 
 mod ack;
-mod history;
+mod eip712;
+mod ids;
 mod key;
 mod ping;
 mod right;
-mod scheme;
 mod status;
-mod wallet;
+mod tags;
 
 pub use ack::Ack;
-#[cfg(feature = "zk")]
-pub use history::WindowTree;
-pub use history::{Event, History, HistoryError, TreeMembers, WalletSlot};
-pub use key::{RightKey, open_digest};
+pub use ids::{Nullifier, RightId, right_scope, wallet_id};
+pub use key::{PublicKey, RightKey, open_digest};
 pub use ping::{Ping, SignedPing};
-pub use right::{AnonRight, Nullifier, Right, RightId, right_message, right_scope};
-pub use scheme::{KeyScheme, RightPublicKey, RightSignature};
+pub use right::{AnonRight, Right, WalletRight, right_message, wallet_key_digest};
 pub use status::{CloseReason, SessionStatus};
-pub use wallet::{WalletRight, wallet_id, wallet_key_digest};
+pub use tags::{TagKey, Tags};
 
 use sha3::{Digest as _, Keccak256};
 
 use crate::id::Address;
+
+/// A block's length in seconds.
+pub const BLOCK_SECONDS: u64 = 300;
+
+/// The blocks of a window: a day of [`BLOCK_SECONDS`].
+pub const BLOCKS: u16 = 288;
+
+/// The tag of a right's key in what the settlement hashes: P-256.
+pub(crate) const SCHEME_P256: u8 = 2;
 
 /// What every signature in the journal is bound to: the chain, the
 /// settlement contract, and the protocol's directory. A receipt made for one
@@ -182,14 +205,14 @@ impl Encoder {
     }
 }
 
-/// How a record is tagged in a segment.
+/// How a record is tagged.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Kind {
-    AnonRight = 6,
-    WalletRight = 7,
-    Ping = 8,
-    Ack = 5,
+    AnonRight = 9,
+    WalletRight = 10,
+    Ping = 11,
+    Ack = 12,
 }
 
 #[cfg(test)]

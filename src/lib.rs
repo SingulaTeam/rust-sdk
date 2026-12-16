@@ -12,10 +12,10 @@
 //!
 //! | Module          | Feature  | What it is                                                        |
 //! |-----------------|----------|-------------------------------------------------------------------|
-//! | crate root      | —        | Identifiers, the digests a session signs, the session key exchange |
-//! | `journal`       | —        | Rights, pings, acknowledgements and the chain's history           |
+//! | crate root      | —        | Identifiers, the session key exchange, the sign-in message        |
+//! | `journal`       | —        | Rights, pings and acknowledgements: the records settlement takes  |
 //! | `chain`         | `chain`  | Typed reads of the protocol's contracts                           |
-//! | `zk`            | `zk`     | Anonymous identities, the subscriber group, membership proofs     |
+//! | `zk`            | `zk`     | Anonymous identities, the subscriber tree, a right's proof        |
 //! | `client`        | `client` | Control Plane calls, and `client::Singula` over all of it         |
 //!
 //! Most applications start at `client::Singula`: `connect` opens a session
@@ -27,16 +27,17 @@
 //! What a session is made of, should you need the wire formats directly:
 //!
 //! 1. Admission: the day's [`journal::Right`] of one of the subscriber's
-//!    slots — an anonymous proof, or the Orbit owner's delegation — and its
+//!    slots — an anonymous proof, or the Orbit owner's grant — and its
 //!    [`journal::RightKey`]'s signature over the Control Plane's challenge.
-//! 2. Ask for a session, sending the public halves of a fresh
-//!    [`SessionKeypair`] and [`CheckpointKey`].
+//! 2. Ask for a session, sending the public half of a fresh
+//!    [`SessionKeypair`].
 //! 3. Open the node's [`SealedCredentials`] with [`SessionKeypair::open`],
 //!    checking them against the signer [`Address`] the node registered on
 //!    chain.
-//! 4. While the session runs, sign a [`journal::Ping`] every few minutes and
-//!    check the [`journal::Ack`] each answer carries against the Control
-//!    Plane's signer on chain. To end it early, sign an [`Ending`].
+//! 4. While the session runs, sign a [`journal::Ping`] of the tags of its
+//!    five-minute blocks so far every third of the network's block gap, and
+//!    check each [`journal::Ack`] against the Control Plane's signer on
+//!    chain. The session ends when its pings stop.
 //!
 //! A wallet signs in with a [`SignInMessage`] to buy and activate Orbits.
 
@@ -44,7 +45,6 @@
 pub mod chain;
 #[cfg(feature = "client")]
 pub mod client;
-mod digest;
 mod eth;
 #[cfg(any(feature = "chain", feature = "zk"))]
 mod hex;
@@ -52,15 +52,12 @@ mod id;
 pub mod journal;
 mod session;
 mod sign_in;
-mod signing;
 #[cfg(feature = "zk")]
 pub mod zk;
 
-pub use digest::{Digest, Ending};
 pub use id::{
     Address, AddressError, Epoch, RequestId, RequestIdError, SessionId, SessionIdError, StarId,
     UnixTime,
 };
 pub use session::{Credentials, Field, OpenError, SealedCredentials, SessionKeypair};
 pub use sign_in::{SignInError, SignInMessage};
-pub use signing::{CheckpointKey, Signature};

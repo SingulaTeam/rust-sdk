@@ -6,7 +6,6 @@ use std::str::FromStr;
 use ark_bn254::Fr;
 use ark_ff::{BigInt, BigInteger as _, PrimeField as _};
 use light_poseidon::{Poseidon, PoseidonHasher as _};
-use sha3::{Digest as _, Keccak256};
 
 /// An element of the BN254 scalar field: an identity commitment, a group
 /// root, a nullifier.
@@ -54,15 +53,6 @@ impl FieldElement {
         Fr::from_bigint(BigInt(limbs))
             .map(Self)
             .ok_or(FieldElementError::OutOfRange)
-    }
-
-    /// Semaphore's hash of a public input: keccak-256 of the value as 32
-    /// bytes big-endian, shifted right by eight bits so it fits the field.
-    pub(crate) fn semaphore_hash(value_be: &[u8; 32]) -> Self {
-        let digest = Keccak256::digest(value_be);
-        let mut shifted = [0; 32];
-        shifted[1..].copy_from_slice(&digest[..31]);
-        Self(Fr::from_be_bytes_mod_order(&shifted))
     }
 }
 
@@ -133,6 +123,16 @@ impl Poseidon2 {
             .hash(&[left, right])
             .unwrap_or_else(|_| unreachable!("two inputs for a width-2 hasher"))
     }
+}
+
+/// Poseidon over three inputs with circomlib's parameters: the hash of a
+/// subscriber leaf.
+pub(crate) fn poseidon3(inputs: [Fr; 3]) -> Fr {
+    // As for `Poseidon2`: circomlib's parameters exist for width 3, and the
+    // hasher is given exactly three inputs.
+    Poseidon::<Fr>::new_circom(3)
+        .and_then(|mut p| p.hash(&inputs))
+        .unwrap_or_else(|_| unreachable!("circom parameters for width 3"))
 }
 
 #[cfg(test)]

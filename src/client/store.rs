@@ -1,7 +1,9 @@
 //! Where the SDK keeps what must outlive the process.
 //!
 //! A subscriber's identity and a week-long sign-in: each is cheap to keep,
-//! and losing one costs the person another wallet prompt.
+//! and losing one costs the person another wallet prompt. The subscriber
+//! tree and a circuit's proving key: public, but large, and slow to fetch
+//! or build again.
 //!
 //! The application decides where these live — a keychain, the platform
 //! keystore, a database — by implementing [`Store`]. The SDK decides what is
@@ -31,6 +33,13 @@ impl Key {
         Self { name, secret: true }
     }
 
+    pub(crate) fn public(name: String) -> Self {
+        Self {
+            name,
+            secret: false,
+        }
+    }
+
     /// The name, such as `identity/<wallet>`.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -38,7 +47,9 @@ impl Key {
     }
 
     /// Whether the value lets its holder act as the subscriber: an identity
-    /// secret or a sign-in.
+    /// secret, a sign-in or a device key. The others — the subscriber tree,
+    /// a circuit's proving key — are public data kept to save downloading
+    /// them again.
     #[must_use]
     pub fn is_secret(&self) -> bool {
         self.secret

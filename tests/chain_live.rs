@@ -46,61 +46,43 @@ async fn every_listed_control_plane_is_a_control_plane() {
 
 #[tokio::test]
 #[ignore = "needs the network and SINGULA_RPC_URL"]
-async fn the_subscriber_set_builds_a_group() {
-    let chain = connect().await;
-    let version = chain.circuit_version().await.expect("readable");
-    assert!(version.starts_with("semaphore/4."), "{version}");
-    let commitments = chain.subscriber_commitments().await.expect("readable");
-    let group = chain
-        .subscriber_group()
-        .await
-        .expect("the set is a valid group");
-    assert_eq!(group.len(), commitments.len());
-}
-
-#[tokio::test]
-#[ignore = "needs the network and SINGULA_RPC_URL"]
-async fn the_history_ends_in_the_chains_state() {
-    use singula::journal::Event;
+async fn settlement_reads_hold_together() {
+    use singula::zk::Prover;
 
     let chain = connect().await;
-    let mut history = singula::chain::ChainHistory::new();
-    history
-        .refresh(&chain)
+    let direct = chain
+        .direct_settlement()
         .await
-        .expect("the history's events are readable");
-    let events = history.history().events();
+        .expect("readable")
+        .expect("the network settles directly");
+    let tree = chain
+        .subscriber_leaves(&direct, 0)
+        .await
+        .expect("the tree is readable");
+    let group = tree.group().expect("the leaves make the registry's root");
+    assert_eq!(group.len(), tree.leaves.len());
 
-    // One Registered per commitment slot.
-    let leaves = events
-        .iter()
-        .filter(|e| matches!(e, Event::Registered { .. }))
-        .count();
-    let on_chain = chain.subscriber_commitments().await.expect("readable");
-    assert_eq!(leaves, on_chain.len(), "one leaf per commitment slot");
-
-    // Every listed Control Plane, with the signer its last event names.
-    for cp in chain.control_planes().await.expect("readable") {
-        let signer = chain
-            .star(cp.star)
-            .await
-            .expect("readable")
-            .expect("exists")
-            .signer;
-        let last = events.iter().rev().find_map(|e| match e {
-            Event::Signer {
-                star,
-                signer,
-                control_plane,
-                ..
-            } if *star == cp.star => Some((*signer, *control_plane)),
-            _ => None,
-        });
-        assert_eq!(
-            last,
-            Some((signer, true)),
-            "listed Control Plane {}",
-            cp.star
+    let window = chain
+        .deployment()
+        .clock
+        .current_epoch()
+        .expect("after epoch 0");
+    if direct.settles(window) {
+        assert!(
+            chain
+                .window_end(&direct, window)
+                .await
+                .expect("readable")
+                .is_some(),
+            "the current window has begun"
         );
     }
+    // The network launched with the key the crate carries.
+    assert_eq!(
+        chain
+            .proving_key_hash(&direct, direct.from)
+            .await
+            .expect("readable"),
+        Prover::BUNDLED_KEY_HASH
+    );
 }

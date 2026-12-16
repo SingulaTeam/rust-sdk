@@ -6,35 +6,43 @@
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use singula::journal::JournalParams;
-use singula::zk::{Claim, FieldElement, Group, Identity, Prover};
+use singula::zk::{Claim, FieldElement, Group, Identity, Prover, Term};
 use singula::{Address, Epoch};
 
 fn prove(c: &mut Criterion) {
     let identity = Identity::from_signature("0xbench");
-    // A full tree: the deepest path the circuit allows, the worst case.
-    let mut members: Vec<FieldElement> = (1..1u64 << 16)
+    let params = JournalParams::new(421_614, Address([1; 20]), Address([2; 20]));
+    let term = Term {
+        start: 0,
+        end: 2_000,
+    };
+    // The circuit hashes all 32 levels whatever the tree's size, so a small
+    // tree costs as much to prove in as a full one.
+    let members: Vec<FieldElement> = (1..1u64 << 16)
         .map(|i| i.to_string().parse())
         .collect::<Result<_, _>>()
         .expect("small integers are field elements");
-    members.push(identity.commitment());
-    let Ok(group) = Group::new(&members) else {
+    let leaves: Vec<FieldElement> = members[..1000]
+        .iter()
+        .copied()
+        .chain([term.leaf(identity.commitment())])
+        .collect();
+    let Ok(tree) = Group::new(&leaves) else {
         return;
     };
     let Ok(prover) = Prover::new() else { return };
-    let key = identity.right_key(
-        JournalParams::new(421_614, Address([1; 20]), Address([2; 20])),
+    let claim = Claim::new(
         Epoch(170),
+        1_000,
+        identity.right_key(params, Epoch(170)).public_key(),
+        identity.tag_key(params, Epoch(170)).commit(),
     );
-    let claim = Claim::Right {
-        window: Epoch(170),
-        key: key.public_key(),
-    };
 
     c.bench_function("load the circuit", |b| b.iter(Prover::new));
-    c.bench_function("prove at depth 16", |b| {
-        b.iter(|| prover.prove(&identity, &group, claim));
+    c.bench_function("prove a right", |b| {
+        b.iter(|| prover.prove(&identity, term, &tree, &claim));
     });
-    c.bench_function("build a 2^16 group", |b| b.iter(|| Group::new(&members)));
+    c.bench_function("build a 2^16 tree", |b| b.iter(|| Group::new(&members)));
 }
 
 criterion_group! {

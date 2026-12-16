@@ -5,8 +5,8 @@
 //! ```
 //!
 //! The wallet here is a fresh key with no subscription, so this stops at
-//! "not in the anonymity set" unless you give it a subscriber's key: buy and
-//! activate first, with `Singula::mint` and `Singula::activate`.
+//! "not registered" unless you give it a subscriber's key: buy and activate
+//! first, with `Singula::mint` and `Singula::activate`.
 
 // An example's output is what it prints; the library itself never does.
 #![allow(clippy::print_stderr)]
@@ -14,22 +14,16 @@
 use singula::chain::{Chain, HttpRpc, Network};
 use singula::client::store::FileStore;
 use singula::client::wallet::LocalWallet;
-use singula::client::{ConnectOptions, Singula, Traffic};
-use singula::zk::Prover;
+use singula::client::{ConnectOptions, Singula};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = std::env::var("SINGULA_RPC_URL")?;
     let chain = Chain::connect(HttpRpc::new(&url)?, Network::ARBITRUM_SEPOLIA).await?;
-    let singula = Singula::new(chain, Prover::new()?, FileStore::new("./singula-data")?);
+    let singula = Singula::new(chain, FileStore::new("./singula-data")?);
 
     let wallet = LocalWallet::random();
-    // Read your tunnel engine's counters for this session here.
-    let meter = || Traffic { up: 0, down: 0 };
-
-    let mut conn = singula
-        .connect(&wallet, ConnectOptions::new(), meter)
-        .await?;
+    let mut conn = singula.connect(&wallet, ConnectOptions::new()).await?;
     let tunnel = conn.tunnel();
     eprintln!("node {} at {}:{}", conn.node(), tunnel.address, tunnel.port);
 

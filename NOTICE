@@ -1,17 +1,32 @@
 singula bundles or adapts the following third-party work.
 
-zk/semaphore-16.zkey
+zk/singula-right-32.zkey
+    The proving key of the SingulaRight circuit
+    (https://github.com/SingulaTeam/circuits, circuits/singula-right.circom)
+    the network launched with: the key the first SingulaRightVerifier names
+    by its provingKeyHash.
+    SHA-256 40867ee28572e088db2e880ce86cc728ae2181e66789f617210240f160f4e637
+
+zk/singula-right-32.graph
+    The same circuit compiled to a circom-witnesscalc graph by build-circuit
+    0.1.1 (iden3/circom-witnesscalc, MIT OR Apache-2.0); that repository
+    rebuilds it and checks it. A rebuild gives the same nodes byte for byte;
+    the order of the input names at the end of the file varies between
+    builds.
+    SHA-256 9b3da5e635683854c9f1023ec3f3fcef4b235592d4503f2d722723dfe6a9af5e
+
+src/zk/zkey.rs, src/zk/reduction.rs
+    Follow the zkey reader and CircomReduction of circom-prover 0.1.4
+    (zkmopro, MIT OR Apache-2.0), which took them from ark-circom.
+
+tests/data/semaphore-16.zkey
     The Semaphore 4.13.0 proving key for trees of depth 16, from the
     Semaphore trusted setup, as published by Privacy & Scaling Explorations
-    at https://snark-artifacts.pse.dev/semaphore/4.13.0/semaphore-16.zkey
+    at https://snark-artifacts.pse.dev/semaphore/4.13.0/semaphore-16.zkey,
+    kept for a test only: a good key of another circuit, which the prover
+    must refuse. Not part of the published crate.
     SHA-256 948763c7315a337b7722c0344a28af4be66fbbc618474d6dbe9036e799d1a3b5
     Semaphore is MIT licensed, © Ethereum Foundation.
-
-zk/semaphore-16.graph
-    The same circuit compiled to a circom-witnesscalc graph, as shipped in
-    semaphore-rs 0.1.0 (witness_graph/semaphore-16.bin).
-    SHA-256 55702b8b08e6bf03a11244ba0f922a27d34a48e4419020b9215316dfe2d41f35
-    semaphore-rs is MIT licensed, © 2025 Ethereum Foundation.
 
 src/zk/baby_jubjub.rs, src/zk/identity.rs
     The Baby Jubjub curve parameters and the identity derivation follow

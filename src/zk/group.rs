@@ -5,18 +5,20 @@ use ark_ff::Zero as _;
 
 use super::field::{FieldElement, Poseidon2};
 
-/// The deepest tree the circuit accepts: 2^16 members.
-pub const MAX_DEPTH: usize = 16;
+/// The deepest tree the circuit accepts: 2^32 members, the depth of
+/// [`Prover`](super::Prover)'s circuit.
+pub const MAX_DEPTH: usize = 32;
 
-/// The subscribers' identity commitments, as a Lean incremental Merkle tree.
+/// The subscriber registry's leaves, as a Lean incremental Merkle tree.
 ///
 /// This is the tree Semaphore v4 uses: leaves in insertion order, each pair
 /// hashed with Poseidon, and a node without a right sibling carried up
-/// unchanged rather than paired with a zero. Its root is what the Control
-/// Plane checks a proof against, so the leaves must be exactly the
-/// registry's, in the registry's order — including the zeros it leaves where
-/// a member was removed, which keep every later member's position, and so
-/// their proofs, intact.
+/// unchanged rather than paired with a zero. Its root is what a proof is
+/// checked against, so the leaves must be exactly the registry's, in the
+/// registry's order.
+///
+/// The leaves are [`Term::leaf`](super::Term::leaf)s, and nothing is ever
+/// removed.
 ///
 /// # Examples
 ///
@@ -61,12 +63,12 @@ impl Group {
     ///
     /// # Errors
     ///
-    /// Returns [`GroupError`] if there are no members or more than 2^16.
+    /// Returns [`GroupError`] if there are no members or more than 2^32.
     pub fn new(members: &[FieldElement]) -> Result<Self, GroupError> {
         if members.is_empty() {
             return Err(GroupError::Empty);
         }
-        if members.len() > 1 << MAX_DEPTH {
+        if u64::try_from(members.len()).unwrap_or(u64::MAX) > 1 << MAX_DEPTH {
             return Err(GroupError::TooLarge(members.len()));
         }
 
@@ -84,6 +86,86 @@ impl Group {
             levels.push(next);
         }
         Ok(Self { levels })
+    }
+
+    /// Adds `members` after the last, as the registry appends leaves:
+    /// only the nodes above the new members are hashed again, so a tree
+    /// kept from before follows the registry for the cost of what it added.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GroupError::TooLarge`] if the group would pass 2^32
+    /// members, and leaves it as it was.
+    pub fn extend(&mut self, members: &[FieldElement]) -> Result<(), GroupError> {
+        let total = self.len().saturating_add(members.len());
+        if u64::try_from(total).unwrap_or(u64::MAX) > 1 << MAX_DEPTH {
+            return Err(GroupError::TooLarge(total));
+        }
+        let mut poseidon = Poseidon2::new();
+        // The first position on each level whose node changes.
+        let mut from = self.len();
+        self.levels[0].extend(members.iter().map(|m| m.0));
+        let mut k = 0;
+        while self.levels[k].len() > 1 {
+            if k + 1 == self.levels.len() {
+                self.levels.push(Vec::new());
+            }
+            let (below, above) = self.levels.split_at_mut(k + 1);
+            let (level, next) = (&below[k], &mut above[0]);
+            from /= 2;
+            next.truncate(from);
+            next.extend(level[2 * from..].chunks(2).map(|pair| match *pair {
+                [left, right] => poseidon.hash(left, right),
+                _ => pair[0],
+            }));
+            k += 1;
+        }
+        Ok(())
+    }
+
+    /// The tree as the client keeps it between runs: the member count, 8
+    /// bytes big-endian, then every level from the members up, each node
+    /// 32 bytes big-endian. Read back without hashing.
+    #[cfg(feature = "client")]
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let nodes: usize = self.levels.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(8 + 32 * nodes);
+        out.extend_from_slice(&(self.len() as u64).to_be_bytes());
+        for node in self.levels.iter().flatten() {
+            out.extend_from_slice(&FieldElement(*node).to_be_bytes());
+        }
+        out
+    }
+
+    /// Reads [`to_bytes`](Self::to_bytes); `None` unless the bytes are a
+    /// whole tree of that shape. The nodes are not hashed again: the caller
+    /// checks the root against the registry.
+    #[cfg(feature = "client")]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (count, mut nodes) = bytes.split_first_chunk::<8>()?;
+        let mut len = usize::try_from(u64::from_be_bytes(*count)).ok()?;
+        if len == 0 || u64::try_from(len).ok()? > 1 << MAX_DEPTH {
+            return None;
+        }
+        let mut levels = Vec::new();
+        loop {
+            let (level, rest) = nodes.split_at_checked(len.checked_mul(32)?)?;
+            levels.push(
+                level
+                    .chunks_exact(32)
+                    .map(|c| {
+                        let word: &[u8; 32] = c.try_into().ok()?;
+                        FieldElement::from_be_bytes(word).ok().map(|e| e.0)
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            );
+            nodes = rest;
+            if len == 1 {
+                break;
+            }
+            len = len.div_ceil(2);
+        }
+        nodes.is_empty().then_some(Self { levels })
     }
 
     /// The tree's root.
@@ -117,14 +199,14 @@ impl Group {
         false
     }
 
-    /// Where `commitment` sits among the members, if it is one. Zero, the
-    /// mark of a removed member, is never a member.
+    /// Where `leaf` sits among the members, if it is one. Zero, the mark of
+    /// a removed member, is never a member.
     #[must_use]
-    pub fn index_of(&self, commitment: FieldElement) -> Option<usize> {
-        if commitment.0.is_zero() {
+    pub fn index_of(&self, leaf: FieldElement) -> Option<usize> {
+        if leaf.0.is_zero() {
             return None;
         }
-        self.levels[0].iter().position(|&m| m == commitment.0)
+        self.levels[0].iter().position(|&m| m == leaf.0)
     }
 
     /// The path from member `index` to the root.
@@ -251,6 +333,42 @@ mod tests {
         );
         assert_eq!(group.index_of(elements(&["3"])[0]), Some(2));
         assert_eq!(group.index_of(elements(&["0"])[0]), None);
+    }
+
+    #[test]
+    fn grows_to_the_tree_built_at_once() {
+        let values: Vec<String> = (1..=37).map(|i| i.to_string()).collect();
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        let all = elements(&refs);
+        // Every split, including growth past a power of two.
+        for first in 1..all.len() {
+            let mut group = Group::new(&all[..first]).expect("a valid group");
+            for chunk in all[first..].chunks(3) {
+                group.extend(chunk).expect("fits");
+            }
+            assert!(group == Group::new(&all).expect("a valid group"), "{first}");
+        }
+        let mut group = Group::new(&all[..1]).expect("a valid group");
+        group.extend(&[]).expect("nothing to add");
+        assert_eq!(group.len(), 1);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn reads_back_what_it_wrote() {
+        for n in [1, 2, 5, 16, 37] {
+            let values: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
+            let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+            let group = Group::new(&elements(&refs)).expect("a valid group");
+            let bytes = group.to_bytes();
+            assert!(Group::from_bytes(&bytes) == Some(group), "{n}");
+            assert!(Group::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+            let mut longer = bytes.clone();
+            longer.push(0);
+            assert!(Group::from_bytes(&longer).is_none());
+        }
+        assert!(Group::from_bytes(&[0; 8]).is_none());
+        assert!(Group::from_bytes(&[]).is_none());
     }
 
     #[test]

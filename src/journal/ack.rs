@@ -1,25 +1,26 @@
-//! A Control Plane's acknowledgement of a ping.
+//! A Control Plane's acknowledgement of a session's blocks.
 
+use super::Kind;
 use super::ping::Ping;
-use super::right::RightId;
-use super::{Encoder, JournalParams, Kind};
+use super::tags::Tags;
+use super::{Encoder, JournalParams, RightId};
 use crate::eth;
-use crate::id::{Address, Epoch, SessionId, StarId};
+use crate::id::{Address, Epoch, StarId};
 
-/// The length of an acknowledgement's segment record.
-const LEN: usize = 146;
+/// The length of an acknowledgement's record.
+const LEN: usize = 190;
 
-/// Control Plane `cp`'s acknowledgement of a ping: it holds the client's
-/// ping of session `session` with `total` seconds, and takes on publishing
-/// it in time. Its signer signs
+/// Control Plane `cp`'s acknowledgement of the blocks tagged `acked` of a
+/// session — the one whose ping carried `time_hash` — of right `id` on node
+/// `node`: it saw those blocks whole, and takes on posting them before the
+/// window's deadline. Its signer signs
 ///
 /// ```text
-/// keccak256("singula-ack-v1" ‖ chainId ‖ domain ‖ window ‖ id ‖ session ‖ node ‖ cp ‖ total)
+/// keccak256("singula-ack-v3" ‖ chainId ‖ domain ‖ window ‖ id ‖ node ‖ cp ‖ acked (36) ‖ timeHash)
 /// ```
 ///
-/// raw, `r ‖ s ‖ v`. The Control Plane hands the same receipt to the
-/// session's node, which keeps serving the session only while new ones
-/// come.
+/// raw, `r ‖ s ‖ v`. The Control Plane hands the same acknowledgement to the
+/// session's node, which may post it itself if the Control Plane does not.
 ///
 /// An acknowledgement proves itself: [`signer`](Self::signer) recovers who
 /// signed it, and the client compares that with the Control Plane's signer
@@ -31,24 +32,24 @@ pub struct Ack {
     pub window: Epoch,
     /// The ping's right.
     pub id: RightId,
-    /// The ping's session.
-    pub session: SessionId,
     /// The ping's node.
     pub node: StarId,
     /// The Control Plane acknowledging it.
     pub cp: StarId,
-    /// The ping's total.
-    pub total: u64,
+    /// The tags of the session's blocks the Control Plane saw whole.
+    pub acked: Tags,
+    /// The time hash of the ping acknowledged.
+    pub time_hash: [u8; 32],
     /// `r ‖ s ‖ v` by the Control Plane's signer over
     /// [`digest`](Self::digest).
     pub signature: [u8; 65],
 }
 
 impl Ack {
-    /// Reads a segment record, 146 bytes:
+    /// Reads a journal record, 190 bytes:
     ///
     /// ```text
-    /// 0x05 ‖ window ‖ id ‖ session ‖ node ‖ cp ‖ total ‖ signature (65)
+    /// 0x0c ‖ window ‖ id ‖ node ‖ cp ‖ acked (36) ‖ timeHash ‖ signature (65)
     /// ```
     ///
     /// Returns `None` if the bytes are not one acknowledgement record.
@@ -65,32 +66,34 @@ impl Ack {
         };
         let mut id = [0u8; 32];
         id.copy_from_slice(&record[9..41]);
-        let mut session = [0u8; 16];
-        session.copy_from_slice(&record[41..57]);
+        let mut acked = [0u8; 36];
+        acked.copy_from_slice(&record[57..93]);
+        let mut time_hash = [0u8; 32];
+        time_hash.copy_from_slice(&record[93..125]);
         let mut signature = [0u8; 65];
-        signature.copy_from_slice(&record[81..146]);
+        signature.copy_from_slice(&record[125..190]);
         Some(Self {
             window: Epoch(u64_at(1)),
             id: RightId(id),
-            session: SessionId::from_bytes(session),
-            node: StarId(u64_at(57)),
-            cp: StarId(u64_at(65)),
-            total: u64_at(73),
+            node: StarId(u64_at(41)),
+            cp: StarId(u64_at(49)),
+            acked: Tags::from_bytes(acked),
+            time_hash,
             signature,
         })
     }
 
-    /// The segment record; see [`decode`](Self::decode).
+    /// The journal record; see [`decode`](Self::decode).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Encoder::default();
         e.u8(Kind::Ack as u8)
             .u64(self.window.0)
             .bytes(&self.id.0)
-            .bytes(&self.session.to_bytes())
             .u64(self.node.0)
             .u64(self.cp.0)
-            .u64(self.total)
+            .bytes(self.acked.as_bytes())
+            .bytes(&self.time_hash)
             .bytes(&self.signature);
         e.into_bytes()
     }
@@ -98,32 +101,34 @@ impl Ack {
     /// What the Control Plane's signer signs.
     #[must_use]
     pub fn digest(&self, params: JournalParams) -> [u8; 32] {
-        let mut e = Encoder::tagged("singula-ack-v1");
+        let mut e = Encoder::tagged("singula-ack-v3");
         e.params(params)
             .u64(self.window.0)
             .bytes(&self.id.0)
-            .bytes(&self.session.to_bytes())
             .u64(self.node.0)
             .u64(self.cp.0)
-            .u64(self.total);
+            .bytes(self.acked.as_bytes())
+            .bytes(&self.time_hash);
         e.keccak()
     }
 
-    /// Who signed it, or `None` if the signature recovers to no key.
+    /// Who signed it; `None` unless the signature is in the one form the
+    /// settlement takes — `v` 27 or 28, `s` in the lower half of the order —
+    /// since a node could not post any other.
     #[must_use]
     pub fn signer(&self, params: JournalParams) -> Option<Address> {
-        eth::recover(&self.digest(params), &self.signature).ok()
+        eth::recover_strict(&self.digest(params), &self.signature).ok()
     }
 
-    /// Whether it acknowledges exactly `ping`: the same right, session,
-    /// node, Control Plane and total.
+    /// Whether it acknowledges blocks of `ping`'s session: the same right,
+    /// node, Control Plane and time hash, and only blocks the ping names.
     #[must_use]
     pub fn acknowledges(&self, ping: &Ping) -> bool {
         self.window == ping.window
             && self.id == ping.id
-            && self.session == ping.session
             && self.node == ping.node
             && self.cp == ping.cp
-            && self.total == ping.total
+            && self.time_hash == ping.time_hash
+            && self.acked.is_subset(&ping.tags)
     }
 }

@@ -36,6 +36,23 @@ pub(crate) fn recover(prehash: &[u8; 32], signature: &[u8; 65]) -> Result<Addres
     Ok(address_of(&key))
 }
 
+/// [`recover`] as `OpenZeppelin`'s ECDSA recovers on chain: `v` 27 or 28
+/// only, and `s` in the lower half of the order. A signature a contract
+/// refuses is refused here too, though its key could be recovered.
+pub(crate) fn recover_strict(
+    prehash: &[u8; 32],
+    signature: &[u8; 65],
+) -> Result<Address, Unrecoverable> {
+    if !matches!(signature[64], 27 | 28) {
+        return Err(Unrecoverable);
+    }
+    let rs = Signature::from_slice(&signature[..64]).map_err(|_| Unrecoverable)?;
+    if rs.normalize_s() != rs {
+        return Err(Unrecoverable);
+    }
+    recover(prehash, signature)
+}
+
 #[cfg(any(test, feature = "client"))]
 /// Signs `prehash` as Ethereum does: `r ‖ s ‖ v` with `v` in {27, 28}, and a
 /// low `s`, the only form contracts using `OpenZeppelin`'s ECDSA accept.
@@ -102,6 +119,29 @@ mod tests {
             recover(&hash, &signature),
             Ok(address_of(key().verifying_key()))
         );
+    }
+
+    #[test]
+    fn strict_recovery_takes_only_what_a_contract_takes() {
+        let hash = personal_message_hash(b"hello");
+        let signature = sign(&key(), &hash);
+        let signer = Ok(address_of(key().verifying_key()));
+        assert_eq!(recover_strict(&hash, &signature), signer);
+
+        let mut zero_one = signature;
+        zero_one[64] -= 27;
+        assert_eq!(recover(&hash, &zero_one), signer, "the loose form");
+        assert_eq!(recover_strict(&hash, &zero_one), Err(Unrecoverable));
+
+        // The high-s twin: s ↦ n − s and the other recovery id. The same key
+        // signed it, but OpenZeppelin refuses it.
+        let rs = Signature::from_slice(&signature[..64]).expect("a signature");
+        let twin = Signature::from_scalars(rs.r(), -*rs.s()).expect("a signature");
+        let mut high = [0; 65];
+        high[..64].copy_from_slice(&twin.to_bytes());
+        high[64] = if signature[64] == 27 { 28 } else { 27 };
+        assert_eq!(recover(&hash, &high), signer, "the loose form");
+        assert_eq!(recover_strict(&hash, &high), Err(Unrecoverable));
     }
 
     #[test]

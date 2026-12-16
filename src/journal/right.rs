@@ -1,135 +1,100 @@
 //! A slot's day: anonymous or a wallet's.
 
-use std::fmt;
+use std::sync::LazyLock;
 
-use sha3::{Digest as _, Keccak256};
-
-use super::scheme::RightPublicKey;
-use super::wallet::WalletRight;
-use super::{Encoder, JournalParams, Kind};
+use super::eip712::{eip712_digest, keccak, word};
+use super::key::PublicKey;
+use super::{Encoder, JournalParams, Nullifier, RightId, right_scope, wallet_id};
+use super::{Kind, SCHEME_P256};
 use crate::id::Epoch;
 
-/// What a right's pings name it by: an anonymous right's nullifier, or a
-/// wallet right's [`wallet_id`](super::wallet_id).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RightId(pub [u8; 32]);
-
-impl fmt::Debug for RightId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RightId(")?;
-        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))?;
-        write!(f, ")")
-    }
-}
-
-/// An anonymous right's nullifier: the same for one slot all day, and
-/// different every day, so it names the slot's day and nothing that links
-/// two days.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Nullifier(pub [u8; 32]);
-
-impl fmt::Debug for Nullifier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Nullifier(")?;
-        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))?;
-        write!(f, ")")
-    }
-}
-
-/// The scope tag of a right: `3`, apart from every other scope a
-/// subscriber's identity proves under, so no other proof passes for one.
-const RIGHT_DOMAIN: u8 = 3;
-
-/// The scope a right for `window` is proved under, as 32 bytes big-endian:
-/// `3 << 128 | window << 64`. One identity — one slot — has exactly one
-/// nullifier per window.
-#[must_use]
-pub fn right_scope(window: Epoch) -> [u8; 32] {
-    let mut be = [0; 32];
-    be[15] = RIGHT_DOMAIN;
-    be[16..24].copy_from_slice(&window.0.to_be_bytes());
-    be
-}
-
-/// The message a right is proved with, binding its key into the proof:
-/// `keccak256("singula-right-v2" ‖ scope ‖ scheme ‖ key) >> 8`, as 32 bytes
-/// big-endian, with the key as [`RightPublicKey::encode`] writes it.
+/// The message a right is proved with, binding its key and its tag
+/// commitment into the proof:
+///
+/// ```text
+/// keccak256("singula-right-v4" ‖ scope ‖ u8 2 ‖ x ‖ y ‖ tagCommit) >> 8
+/// ```
+///
+/// as 32 bytes big-endian, with `scope` [`right_scope`] and 2 naming P-256.
 ///
 /// # Security
 ///
 /// The message is a public input of the proof, so nobody can take a
-/// client's proof and attach a key of their own.
+/// client's proof and attach a key or a tag key of their own.
 #[must_use]
-pub fn right_message(window: Epoch, key: &RightPublicKey) -> [u8; 32] {
-    let hash: [u8; 32] = Keccak256::new()
-        .chain_update(b"singula-right-v2")
-        .chain_update(right_scope(window))
-        .chain_update(key.encode())
-        .finalize()
-        .into();
+pub fn right_message(window: Epoch, key: &PublicKey, tag_commit: &[u8; 32]) -> [u8; 32] {
+    let hash = keccak(&[
+        b"singula-right-v4",
+        &right_scope(window),
+        &[SCHEME_P256],
+        key.x(),
+        key.y(),
+        tag_commit,
+    ]);
     // Shifted right by one byte, so the value fits the proof's field.
     let mut out = [0; 32];
     out[1..].copy_from_slice(&hash[..31]);
     out
 }
 
-/// A slot's day, proved anonymously: a Semaphore proof of membership in the
-/// window's subscriber tree at history position `position`, whose message
-/// binds a [`RightKey`](super::RightKey).
-///
-/// The position says which tree: the subscriber registry as the chain's
-/// [`History`](super::History) stood after its first `position` events. A
-/// right built on an older position stays good as the chain goes on, so a
-/// client cut off from the chain for a while still builds one every Control
-/// Plane accepts.
+/// A slot's day, proved anonymously: a `SingulaRight` proof that a live
+/// subscriber leaf under the registry's root `root` delegated the window to
+/// `key`, with tag commitment `tag_commit`; see [`right_message`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AnonRight {
     /// The day.
     pub window: Epoch,
-    /// The history position the proof's tree was built at.
-    pub position: u64,
     /// The proof's nullifier, which is also the right's [`RightId`].
     pub nullifier: Nullifier,
+    /// The subscriber registry's root the proof was made against, a field
+    /// element, 32 bytes big-endian.
+    pub root: [u8; 32],
     /// The right key.
-    pub key: RightPublicKey,
-    /// The Groth16 proof as Semaphore packs it, in Ethereum calldata order.
+    pub key: PublicKey,
+    /// The right's [`TagKey::commit`](super::TagKey::commit).
+    pub tag_commit: [u8; 32],
+    /// The Groth16 proof, in Ethereum calldata order.
     pub points: [[u8; 32]; 8],
 }
 
 impl AnonRight {
-    /// A right from its parts: a proof made for its window and key, against
-    /// the tree at history position `position`.
+    /// A right from its parts: a proof made for its window, key and tag
+    /// commitment, against the registry's root `root`.
     #[must_use]
     pub const fn new(
         window: Epoch,
-        position: u64,
         nullifier: Nullifier,
-        key: RightPublicKey,
+        root: [u8; 32],
+        key: PublicKey,
+        tag_commit: [u8; 32],
         points: [[u8; 32]; 8],
     ) -> Self {
         Self {
             window,
-            position,
             nullifier,
+            root,
             key,
+            tag_commit,
             points,
         }
     }
 
-    /// The segment record, 338 bytes for an Ed25519 key:
+    /// The journal record, 425 bytes:
     ///
     /// ```text
-    /// 0x06 ‖ window ‖ position ‖ nullifier ‖ scheme ‖ key ‖ points (8 × 32)
+    /// 0x09 ‖ window ‖ nullifier ‖ root ‖ x ‖ y ‖ tagCommit ‖ points (8 × 32)
     /// ```
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Encoder::default();
         e.u8(Kind::AnonRight as u8)
             .u64(self.window.0)
-            .u64(self.position)
             .bytes(&self.nullifier.0)
-            .bytes(&self.key.encode());
+            .bytes(&self.root)
+            .bytes(self.key.x())
+            .bytes(self.key.y())
+            .bytes(&self.tag_commit);
         for p in &self.points {
             e.bytes(p);
         }
@@ -137,13 +102,143 @@ impl AnonRight {
     }
 }
 
+/// A wallet's right: the Orbit owner's EIP-712 grant of slot `slot` of
+/// Orbit `token` to a device key and a tag commitment, good for every window
+/// up to `not_after`; see [`wallet_key_digest`]. The record carries the
+/// window it is shown for.
+///
+/// Every device of the slot has its own key and its own grant, all with the
+/// same tag commitment: the settlement takes up to 16 keys for one right,
+/// and drops a key whose commitment differs from the first's.
+///
+/// # Security
+///
+/// The record names the Orbit and the slot, and the settlement publishes it
+/// with every acknowledged block: anyone can read which nodes and Control
+/// Planes the Orbit used, and how much. Prefer an [`AnonRight`] wherever the
+/// subscriber can register a commitment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WalletRight {
+    /// The day it is shown for.
+    pub window: Epoch,
+    /// The Orbit.
+    pub token: u64,
+    /// The slot of the Orbit, from 0.
+    pub slot: u32,
+    /// The device key.
+    pub key: PublicKey,
+    /// The slot's [`TagKey::commit`](super::TagKey::commit).
+    pub tag_commit: [u8; 32],
+    /// The last window the grant covers.
+    pub not_after: Epoch,
+    /// `r ‖ s ‖ v` by the Orbit's owner over [`wallet_key_digest`].
+    pub signature: [u8; 65],
+}
+
+impl WalletRight {
+    /// A right from its parts.
+    #[must_use]
+    pub const fn new(
+        window: Epoch,
+        token: u64,
+        slot: u32,
+        key: PublicKey,
+        tag_commit: [u8; 32],
+        not_after: Epoch,
+        signature: [u8; 65],
+    ) -> Self {
+        Self {
+            window,
+            token,
+            slot,
+            key,
+            tag_commit,
+            not_after,
+            signature,
+        }
+    }
+
+    /// The same grant shown for another window: a grant is signed once and
+    /// shown again every day up to `not_after`.
+    #[must_use]
+    pub fn for_window(&self, window: Epoch) -> Self {
+        Self {
+            window,
+            ..self.clone()
+        }
+    }
+
+    /// What its pings name it by; see [`wallet_id`].
+    #[must_use]
+    pub fn id(&self, params: JournalParams) -> RightId {
+        wallet_id(params, self.token, self.slot, self.window)
+    }
+
+    /// The journal record, 190 bytes:
+    ///
+    /// ```text
+    /// 0x0a ‖ window ‖ token ‖ slot (u32) ‖ x ‖ y ‖ tagCommit ‖ not_after ‖ signature (65)
+    /// ```
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Encoder::default();
+        e.u8(Kind::WalletRight as u8)
+            .u64(self.window.0)
+            .u64(self.token)
+            .u32(self.slot)
+            .bytes(self.key.x())
+            .bytes(self.key.y())
+            .bytes(&self.tag_commit)
+            .u64(self.not_after.0)
+            .bytes(&self.signature);
+        e.into_bytes()
+    }
+}
+
+/// The EIP-712 digest an Orbit's owner signs to grant slot `slot` of Orbit
+/// `token` to the device key `key` with tag commitment `tag_commit`, up to
+/// window `not_after`:
+///
+/// ```text
+/// domain: name "Singula", version "1", chainId, verifyingContract = SingulaProtocol
+/// WalletKey(uint64 tokenId, uint32 slot, uint8 keyScheme, bytes key, bytes32 tagCommit, uint64 notAfter)
+/// ```
+///
+/// with `keyScheme` 2, P-256, and `key` the 64 bytes `x ‖ y`.
+#[must_use]
+pub fn wallet_key_digest(
+    params: JournalParams,
+    token: u64,
+    slot: u32,
+    key: &PublicKey,
+    tag_commit: &[u8; 32],
+    not_after: Epoch,
+) -> [u8; 32] {
+    static WALLET_KEY_TYPE: LazyLock<[u8; 32]> = LazyLock::new(|| {
+        keccak(&[
+            b"WalletKey(uint64 tokenId,uint32 slot,uint8 keyScheme,bytes key,bytes32 tagCommit,uint64 notAfter)",
+        ])
+    });
+    let message = keccak(&[
+        WALLET_KEY_TYPE.as_slice(),
+        &word(token),
+        &word(u64::from(slot)),
+        &word(u64::from(SCHEME_P256)),
+        &keccak(&[key.x(), key.y()]),
+        tag_commit,
+        &word(not_after.0),
+    ]);
+    eip712_digest(params, &message)
+}
+
 /// A slot's right for one day, of either kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Right {
-    /// Proved anonymously. Boxed: a proof is twice a delegation's size.
+    /// Proved anonymously. Boxed: a proof is twice a grant's size.
     Anon(Box<AnonRight>),
-    /// Delegated by the Orbit's owner; public.
+    /// Granted by the Orbit's owner; public.
     Wallet(WalletRight),
 }
 
@@ -159,10 +254,19 @@ impl Right {
 
     /// The key it delegates the day to.
     #[must_use]
-    pub fn key(&self) -> RightPublicKey {
+    pub fn key(&self) -> PublicKey {
         match self {
             Self::Anon(r) => r.key,
             Self::Wallet(r) => r.key,
+        }
+    }
+
+    /// Its tag key's commitment.
+    #[must_use]
+    pub fn tag_commit(&self) -> [u8; 32] {
+        match self {
+            Self::Anon(r) => r.tag_commit,
+            Self::Wallet(r) => r.tag_commit,
         }
     }
 
@@ -175,7 +279,7 @@ impl Right {
         }
     }
 
-    /// Its segment record, as a Control Plane takes it.
+    /// Its journal record, as a Control Plane takes it.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         match self {

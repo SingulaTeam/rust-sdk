@@ -170,10 +170,9 @@ impl Rpc for HttpRpc {
     }
 
     async fn logs(&self, filter: &LogFilter) -> Result<Vec<Log>, RpcError> {
-        let events: Vec<String> = filter.events.iter().map(hex::encode_prefixed).collect();
         let params = json!([{
             "address": filter.address.to_string(),
-            "topics": [events],
+            "topics": topics(filter),
             "fromBlock": format!("{:#x}", filter.from),
             "toBlock": format!("{:#x}", filter.to),
         }]);
@@ -202,6 +201,24 @@ impl Rpc for HttpRpc {
         }
         Ok(out)
     }
+}
+
+/// A filter's topics as `eth_getLogs` takes them: the events first, then
+/// each indexed argument or `null` for any, without trailing `null`s.
+fn topics(filter: &LogFilter) -> Value {
+    let events: Vec<String> = filter.events.iter().map(hex::encode_prefixed).collect();
+    let named = filter
+        .indexed
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(0, |i| i + 1);
+    let mut out = vec![Value::from(events)];
+    out.extend(
+        filter.indexed[..named]
+            .iter()
+            .map(|t| t.map_or(Value::Null, |t| Value::from(hex::encode_prefixed(t)))),
+    );
+    Value::from(out)
 }
 
 /// How JSON-RPC names a block.
@@ -243,15 +260,29 @@ struct ReplyError {
     data: Option<Value>,
 }
 
+/// The most of an error's text data kept beside its message.
+const MAX_ERROR_DATA: usize = 256;
+
 impl ReplyError {
-    /// Nodes report a revert as an error carrying the revert data.
+    /// Nodes report a revert as an error carrying the revert data. Some say
+    /// why they refused only in the data, under a bare "invalid params":
+    /// text data is kept after the message, cut short.
     fn into_rpc_error(self) -> RpcError {
         match self.data.as_ref().and_then(|d| data_bytes(d).ok()) {
             Some(data) if self.message.contains("revert") => RpcError::Reverted(data),
-            _ => RpcError::Node {
-                code: self.code,
-                message: self.message,
-            },
+            _ => {
+                let mut message = self.message;
+                if let Some(Value::String(text)) = self.data {
+                    if data_bytes(&Value::from(text.as_str())).is_err() {
+                        message.push_str(": ");
+                        message.extend(text.chars().take(MAX_ERROR_DATA));
+                    }
+                }
+                RpcError::Node {
+                    code: self.code,
+                    message,
+                }
+            }
         }
     }
 }
@@ -282,7 +313,7 @@ fn data_bytes(v: &Value) -> Result<Vec<u8>, RpcError> {
 /// Mozilla's root certificates, for Android, where reqwest's default — the
 /// platform verifier — needs the app's JNI context handed to it first.
 #[cfg(target_os = "android")]
-fn android_roots() -> Vec<reqwest::Certificate> {
+pub(crate) fn android_roots() -> Vec<reqwest::Certificate> {
     webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
         .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
@@ -292,6 +323,35 @@ fn android_roots() -> Vec<reqwest::Certificate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_explained_in_its_data_keeps_the_explanation() {
+        let err = |data: Value| {
+            ReplyError {
+                code: -32602,
+                message: "invalid params".to_owned(),
+                data: Some(data),
+            }
+            .into_rpc_error()
+        };
+        let RpcError::Node { message, .. } =
+            err(Value::from("Block range too large: maximum 55000 blocks"))
+        else {
+            panic!("not a node error");
+        };
+        assert_eq!(
+            message,
+            "invalid params: Block range too large: maximum 55000 blocks"
+        );
+        let RpcError::Node { message, .. } = err(Value::from("0x08c379a0")) else {
+            panic!("not a node error");
+        };
+        assert_eq!(message, "invalid params", "hex data is not text");
+        let RpcError::Node { message, .. } = err(Value::from("x".repeat(1000))) else {
+            panic!("not a node error");
+        };
+        assert_eq!(message.len(), "invalid params: ".len() + MAX_ERROR_DATA);
+    }
 
     #[test]
     fn insists_on_https_off_this_machine() {
@@ -348,6 +408,24 @@ mod tests {
         assert_eq!(quantity(&json!("0x66eee")).ok(), Some(421_614));
         assert!(quantity(&json!("66eee")).is_err());
         assert_eq!(data_bytes(&json!("0x0102")).ok(), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn writes_the_indexed_arguments_asked_for() {
+        let mut filter = LogFilter::new(Address([7; 20]), vec![[1; 32], [2; 32]], 5, 9);
+        assert_eq!(
+            topics(&filter),
+            json!([[hex::encode_prefixed([1; 32]), hex::encode_prefixed([2; 32])]])
+        );
+        filter.indexed[1] = Some([3; 32]);
+        assert_eq!(
+            topics(&filter),
+            json!([
+                [hex::encode_prefixed([1; 32]), hex::encode_prefixed([2; 32])],
+                null,
+                hex::encode_prefixed([3; 32])
+            ])
+        );
     }
 
     #[test]

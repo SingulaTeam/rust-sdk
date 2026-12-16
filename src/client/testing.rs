@@ -4,14 +4,12 @@
 //! the real Control Plane and contracts do, and it seals credentials the way
 //! a node does. A test passes only if the SDK's messages would be accepted.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use aes_gcm::aead::{Aead as _, KeyInit as _};
 use aes_gcm::{Aes256Gcm, Nonce};
 use alloy_primitives::{Address as AlloyAddress, FixedBytes, U256};
 use alloy_sol_types::{Eip712Domain, SolCall as _, SolStruct as _};
-use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
 use hkdf::Hkdf;
 use k256::ecdsa::SigningKey;
 use prost::Message as _;
@@ -36,8 +34,8 @@ use crate::eth;
 use crate::id::{Address, SessionId, StarId, UnixTime};
 use crate::sign_in::SignInMessage;
 
-mod journal;
-pub(super) use journal::{Acks, MockJournal};
+mod ledger;
+pub(super) use ledger::{Acks, MockLedger, Taken as MockPing};
 
 /// The Control Plane's Star id.
 pub(super) const CP: StarId = StarId(8);
@@ -46,11 +44,20 @@ pub(super) const NODE: StarId = StarId(12);
 /// The window everything happens in: the current one, by the test
 /// network's clock.
 pub(super) fn window() -> u64 {
-    let clock = crate::chain::Clock {
+    clock().current_epoch().map_or(0, |e| e.0)
+}
+
+/// The test network's clock.
+pub(super) fn clock() -> crate::chain::Clock {
+    crate::chain::Clock {
         epoch_zero: UnixTime(1_780_417_577),
         epoch_length: std::time::Duration::from_secs(86_400),
-    };
-    clock.current_epoch().map_or(0, |e| e.0)
+    }
+}
+
+/// When window `w` starts on the test network.
+pub(super) fn window_start(w: crate::id::Epoch) -> i64 {
+    clock().epoch_start(w).map_or(i64::MAX, |t| t.0)
 }
 /// The address the node's tunnel settings name.
 pub(super) const NODE_ADDRESS: &str = "203.0.113.7";
@@ -72,9 +79,6 @@ pub(super) struct State {
     /// from before the signature did.
     pub(super) unsigned_credentials: bool,
     pub(super) node_signer: SigningKey,
-    sessions: HashMap<String, Held>,
-    /// Sessions ended by their key.
-    pub(super) ended: Vec<String>,
     /// Relays it accepted, by kind.
     pub(super) relayed: Vec<&'static str>,
     /// The ceilings wallets signed for the purchases it relayed.
@@ -85,8 +89,8 @@ pub(super) struct State {
     pub(super) governed: Vec<Vec<u8>>,
     /// Sessions opened, for distinct ids.
     sessions_opened: u64,
-    /// The shared journal it keeps with its federation.
-    pub(super) journal: MockJournal,
+    /// The ledger it keeps.
+    pub(super) ledger: MockLedger,
 }
 
 /// What one stream has said so far.
@@ -127,11 +131,6 @@ impl State {
     }
 }
 
-struct Held {
-    /// The key that signs the session's end.
-    end_key: VerifyingKey,
-}
-
 /// A running Control Plane.
 #[derive(Clone)]
 pub(super) struct MockCp(Arc<Mutex<State>>);
@@ -140,8 +139,6 @@ impl MockCp {
     pub(super) fn new() -> Self {
         Self(Arc::new(Mutex::new(State {
             node_signer: eth::random_key(),
-            sessions: HashMap::new(),
-            ended: Vec::new(),
             relayed: Vec::new(),
             mint_ceilings: Vec::new(),
             joined: Vec::new(),
@@ -149,7 +146,7 @@ impl MockCp {
             sessions_opened: 0,
             clock: None,
             unsigned_credentials: false,
-            journal: MockJournal::new(),
+            ledger: MockLedger::new(window_start),
         })))
     }
 
@@ -285,14 +282,18 @@ impl MockCp {
                     request_id: r.request_id,
                     challenge: challenge.to_vec(),
                     expires_at: s.now().0 + 60,
-                    cp_star_id: s.journal.challenge_names().0,
+                    cp_star_id: s.ledger.challenge_names().0,
                 })]
             }
-            In::LedgerPing(r) => vec![Out::LedgerAck(self.state().journal.ping(&r))],
+            In::LedgerPing(r) => {
+                let mut s = self.state();
+                let now = s.now();
+                vec![Out::LedgerAck(s.ledger.ping(&r, now))]
+            }
             In::LedgerSessionStatus(r) => {
                 let s = self.state();
                 let (state, reason) = s
-                    .journal
+                    .ledger
                     .statuses
                     .get(&r.session_uuid)
                     .cloned()
@@ -302,11 +303,8 @@ impl MockCp {
                     session_uuid: r.session_uuid,
                     state,
                     reason,
-                    total: 0,
-                    last: 0,
                 })]
             }
-            In::SessionEnd(e) => self.end_signed(&e),
             In::RegisterCommitment(r) => self.register(*wallet, &r),
             In::ActivationRequest(r) => self.activate(*wallet, &r),
             In::MintRequest(r) => self.mint(*wallet, &r),
@@ -350,7 +348,7 @@ impl MockCp {
     }
 
     fn open(&self, challenge: Option<[u8; 32]>, r: wire::SessionRequest) -> Vec<Out> {
-        if !self.state().journal.admitting {
+        if !self.state().ledger.admitting {
             return refuse_with(
                 &r.request_id,
                 wire::ErrorCode::NotAdmitting,
@@ -360,21 +358,15 @@ impl MockCp {
         let Some(access) = r.ledger.as_ref() else {
             return refuse(&r.request_id, "a session opens on a right");
         };
-        if let Err(why) = self
+        let admitted = self
             .state()
-            .journal
-            .admit(challenge, access, &r.session_public_key)
-        {
+            .ledger
+            .admit(challenge, access, &r.session_public_key);
+        if let Err(why) = admitted {
             return refuse(&r.request_id, why);
         }
         let Ok(client_key) = <[u8; 32]>::try_from(r.session_public_key.as_slice()) else {
             return refuse(&r.request_id, "session key");
-        };
-        let Some(end_key) = <[u8; 32]>::try_from(r.checkpoint_public_key.as_slice())
-            .ok()
-            .and_then(|k| VerifyingKey::from_bytes(&k).ok())
-        else {
-            return refuse(&r.request_id, "checkpoint key");
         };
 
         let mut s = self.state();
@@ -401,7 +393,6 @@ impl MockCp {
             &session,
             &credentials.encode_to_vec(),
         );
-        s.sessions.insert(session.to_string(), Held { end_key });
         vec![Out::SessionCredentials(wire::SessionCredentials {
             request_id: r.request_id,
             session_uuid: session.to_string(),
@@ -417,39 +408,6 @@ impl MockCp {
                 sealed.signature.to_vec()
             },
         })]
-    }
-
-    /// An end signed by the session's key: the session ends.
-    fn end_signed(&self, e: &wire::SessionEnd) -> Vec<Out> {
-        let mut s = self.state();
-        let answer = |success: bool, why: &str| {
-            vec![Out::SessionEndResult(wire::SessionEndResult {
-                session_uuid: e.session_uuid.clone(),
-                success,
-                error_message: why.into(),
-            })]
-        };
-        let (Some(held), Ok(session)) = (
-            s.sessions.get(&e.session_uuid),
-            e.session_uuid.parse::<SessionId>(),
-        ) else {
-            return answer(false, "no such session");
-        };
-        let digest = crate::digest::Ending {
-            session: &session,
-            up: u64::try_from(e.final_bytes_uploaded).unwrap_or(0),
-            down: u64::try_from(e.final_bytes_downloaded).unwrap_or(0),
-            timestamp: UnixTime(e.timestamp),
-        }
-        .digest();
-        let signed = Signature::from_slice(&e.signature)
-            .is_ok_and(|sig| held.end_key.verify(digest.as_bytes(), &sig).is_ok());
-        if !signed {
-            return answer(false, "not signed by the session's key");
-        }
-        s.sessions.remove(&e.session_uuid);
-        s.ended.push(e.session_uuid.clone());
-        answer(true, "")
     }
 
     fn register(&self, wallet: Option<Address>, r: &wire::RegisterCommitmentRequest) -> Vec<Out> {

@@ -23,6 +23,9 @@ pub(crate) struct MockRpc {
     pub(crate) chain_id: u64,
     pub(crate) block: u64,
     answers: HashMap<(Address, Vec<u8>), Vec<u8>>,
+    /// Calls that revert, with the revert data; any other unknown call
+    /// reverts with none.
+    reverts: HashMap<(Address, Vec<u8>), Vec<u8>>,
     pub(crate) blocks_seen: Mutex<Vec<Block>>,
     /// The finalized block; `block` (the tip) unless set.
     pub(crate) finalized: Option<u64>,
@@ -42,6 +45,7 @@ impl MockRpc {
             chain_id,
             block: 1_000,
             answers: HashMap::new(),
+            reverts: HashMap::new(),
             blocks_seen: Mutex::new(Vec::new()),
             finalized: None,
             logs: Vec::new(),
@@ -55,6 +59,11 @@ impl MockRpc {
     pub(crate) fn answer<C: SolCall>(&mut self, to: Address, call: &C, ret: &C::Return) {
         self.answers
             .insert((to, call.abi_encode()), C::abi_encode_returns(ret));
+    }
+
+    /// Make `call` on `to` revert with `data`.
+    pub(crate) fn revert<C: SolCall>(&mut self, to: Address, call: &C, data: Vec<u8>) {
+        self.reverts.insert((to, call.abi_encode()), data);
     }
 
     /// Answer `call` on `to` with raw bytes.
@@ -140,7 +149,7 @@ impl Rpc for MockRpc {
             .filter(|(at, l)| {
                 *at == filter.address
                     && (filter.from..=filter.to).contains(&l.block)
-                    && l.topics.first().is_some_and(|t| filter.events.contains(t))
+                    && filter.matches(&l.topics)
             })
             .map(|(_, l)| l.clone())
             .collect();
@@ -182,8 +191,12 @@ impl MockRpc {
             .lock()
             .map_err(|_| RpcError::Malformed("poisoned"))?
             .push(block);
+        let key = (to, data.to_vec());
+        if let Some(revert) = self.reverts.get(&key) {
+            return Err(RpcError::Reverted(revert.clone()));
+        }
         self.answers
-            .get(&(to, data.to_vec()))
+            .get(&key)
             .cloned()
             .ok_or_else(|| RpcError::Reverted(Vec::new()))
     }
