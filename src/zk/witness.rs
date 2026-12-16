@@ -1,11 +1,11 @@
 //! Computing the circuit's witness from its inputs.
 //!
-//! The Semaphore circuit is compiled ahead of time, by circom-witnesscalc,
+//! The right's circuit is compiled ahead of time, by circom-witnesscalc,
 //! into a graph: a flat list of nodes, each an input, a constant or one
 //! arithmetic operation on earlier nodes. Evaluating the nodes in order gives
 //! every signal; the witness is the subset the proving key expects.
 //!
-//! Only the operations the Semaphore graph uses are implemented, and a graph
+//! Only the operations the circuit's graph uses are implemented, and a graph
 //! that uses anything else is refused when it is loaded, not when it is
 //! evaluated. Every node index is checked at load too, so evaluation itself
 //! cannot fail.
@@ -122,6 +122,11 @@ impl Graph {
             inputs,
             input_len,
         })
+    }
+
+    /// The number of signals in a witness.
+    pub(crate) fn witness_len(&self) -> usize {
+        self.witness.len()
     }
 
     /// The witness for these named inputs.
@@ -431,15 +436,18 @@ mod tests {
         let graph = Graph::parse(super::super::prover::GRAPH).expect("the bundled graph loads");
         for name in [
             "secret",
+            "start",
+            "end",
             "merkleProofLength",
             "merkleProofIndex",
             "merkleProofSiblings",
             "message",
             "scope",
+            "windowEnd",
         ] {
             assert!(graph.inputs.contains_key(name), "{name}");
         }
-        assert_eq!(graph.inputs["merkleProofSiblings"].1, 16);
+        assert_eq!(graph.inputs["merkleProofSiblings"].1, 32);
     }
 
     #[test]

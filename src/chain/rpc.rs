@@ -42,7 +42,8 @@ impl Header {
 }
 
 /// Which logs `eth_getLogs` should return: those of one contract, with one
-/// of the given first topics (the event's signature), in a range of blocks.
+/// of the given first topics (the event's signature), in a range of blocks,
+/// and optionally with given values for indexed arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LogFilter {
@@ -50,6 +51,9 @@ pub struct LogFilter {
     pub address: Address,
     /// Any of these as the first topic.
     pub events: Vec<[u8; 32]>,
+    /// The value each indexed argument must have, in order: topics 1 to 3.
+    /// `None` takes any.
+    pub indexed: [Option<[u8; 32]>; 3],
     /// The first block, inclusive.
     pub from: u64,
     /// The last block, inclusive.
@@ -58,15 +62,28 @@ pub struct LogFilter {
 
 impl LogFilter {
     /// Logs of `address` with one of `events` as their first topic, in
-    /// blocks `from` to `to`, inclusive.
+    /// blocks `from` to `to`, inclusive, whatever their indexed arguments.
     #[must_use]
     pub fn new(address: Address, events: Vec<[u8; 32]>, from: u64, to: u64) -> Self {
         Self {
             address,
             events,
+            indexed: [None; 3],
             from,
             to,
         }
+    }
+
+    /// Whether `topics` passes: a first topic among the events, and every
+    /// indexed argument the filter names.
+    #[must_use]
+    pub fn matches(&self, topics: &[[u8; 32]]) -> bool {
+        topics.first().is_some_and(|t| self.events.contains(t))
+            && self
+                .indexed
+                .iter()
+                .enumerate()
+                .all(|(i, want)| want.is_none_or(|w| topics.get(i + 1) == Some(&w)))
     }
 }
 
@@ -139,8 +156,8 @@ pub trait Rpc: Send + Sync {
     /// `eth_getBlockByNumber`, without transactions.
     fn header(&self, block: Block) -> impl Future<Output = Result<Header, RpcError>> + Send;
 
-    /// `eth_getLogs`, in log order. Logs the node marks as removed by a
-    /// reorganisation are left out.
+    /// `eth_getLogs`, in log order: every log [`LogFilter::matches`].
+    /// Logs the node marks as removed by a reorganisation are left out.
     ///
     /// Nodes cap the range a query may span; one refused as too wide is an
     /// [`RpcError::Node`], and the caller asks again over less.
@@ -171,4 +188,26 @@ pub enum RpcError {
     /// The answer was not a well-formed JSON-RPC response.
     #[error("the RPC node's answer is malformed: {0}")]
     Malformed(&'static str),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_filter_matches_its_event_and_the_arguments_it_names() {
+        let mut filter = LogFilter::new(Address([7; 20]), vec![[1; 32]], 0, 9);
+        filter.indexed[1] = Some([3; 32]);
+        assert!(filter.matches(&[[1; 32], [9; 32], [3; 32]]));
+        assert!(
+            !filter.matches(&[[2; 32], [9; 32], [3; 32]]),
+            "another event"
+        );
+        assert!(
+            !filter.matches(&[[1; 32], [9; 32], [4; 32]]),
+            "another value"
+        );
+        assert!(!filter.matches(&[[1; 32], [9; 32]]), "too few topics");
+        assert!(!filter.matches(&[]));
+    }
 }

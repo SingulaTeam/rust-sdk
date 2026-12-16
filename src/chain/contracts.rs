@@ -143,9 +143,50 @@ alloy_sol_types::sol! {
         event SubscriptionActivated(uint256 indexed tokenId, address indexed holder, uint256 activatedAt, uint256 expiresAt);
     }
 
+    /// The registry of direct settlement: a tree of leaves that carry each
+    /// slot's identity and term.
+    interface ISubscriberRegistryV2 {
+        function root() external view returns (uint256);
+        function totalLeaves() external view returns (uint256);
+        function leavesSlice(uint256 start, uint256 count) external view returns (uint256[] memory);
+
+        event Registered(
+            uint256 indexed index, uint256 indexed tokenId, uint256 commitment, uint256 start, uint256 end,
+            uint256 leaf, uint256 root
+        );
+    }
+
     /// The clock Orbits' terms run on, which a pause stops.
     interface IServiceClock {
+        function serviceTimeAt(uint256 t) external view returns (uint256);
+
+        error TimeInFuture();
+
         event Paused(address indexed by, uint256 endsAt);
         event Unpaused(address indexed by);
+    }
+
+    /// The journal's settlement contract, as far as it hands windows over to
+    /// direct settlement.
+    interface IJournalSettlement {
+        function direct() external view returns (address);
+        function switchWindow() external view returns (uint64);
+    }
+
+    /// Direct settlement: the contracts it checks rights against.
+    interface IDirectSettlement {
+        function subscribers() external view returns (address);
+        function clock() external view returns (address);
+        function verifiers() external view returns (address);
+    }
+
+    /// Which verifier checks each window's rights.
+    interface IRightVerifiers {
+        function verifierAt(uint64 w) external view returns (address);
+    }
+
+    /// A `SingulaRight` verifier, and the proving key it pairs with.
+    interface ISingulaRightVerifier {
+        function provingKeyHash() external view returns (bytes32);
     }
 }

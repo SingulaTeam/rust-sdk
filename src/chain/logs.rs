@@ -2,7 +2,6 @@
 
 use super::rpc::{Log, LogFilter, RpcError};
 use super::{Chain, ChainError, Rpc};
-use crate::id::Address;
 
 /// The span of one log query to begin with. Endpoints cap it, each its own
 /// way — Arbitrum's public one at ten million blocks for one address — so
@@ -13,8 +12,8 @@ const FIRST_SPAN: u64 = 10_000_000;
 const MIN_SPAN: u64 = 1_000;
 
 impl<R: Rpc> Chain<R> {
-    /// The events of `address` with one of `events` as their first topic,
-    /// in blocks `from` to `to`, in log order.
+    /// The logs `filter` asks for, in log order, over spans the node
+    /// accepts.
     ///
     /// Each event is asked for on its own and the answers merged: nodes allow
     /// a far wider span for a query with one value per topic — Arbitrum's
@@ -24,35 +23,26 @@ impl<R: Rpc> Chain<R> {
     ///
     /// Returns [`ChainError::Rpc`] if a query fails for any reason other
     /// than its span, or still fails at the narrowest span.
-    pub(crate) async fn logs_between(
-        &self,
-        address: Address,
-        events: &[[u8; 32]],
-        from: u64,
-        to: u64,
-    ) -> Result<Vec<Log>, ChainError> {
+    pub(crate) async fn logs(&self, filter: &LogFilter) -> Result<Vec<Log>, ChainError> {
         let mut out = Vec::new();
-        for event in events {
-            out.extend(self.event_logs(address, *event, from, to).await?);
+        for event in &filter.events {
+            let mut one = filter.clone();
+            one.events = vec![*event];
+            out.extend(self.event_logs(one).await?);
         }
         out.sort_by_key(|l| (l.block, l.index));
         Ok(out)
     }
 
-    /// One event's logs over `from` to `to`, in spans the node accepts.
-    async fn event_logs(
-        &self,
-        address: Address,
-        event: [u8; 32],
-        from: u64,
-        to: u64,
-    ) -> Result<Vec<Log>, ChainError> {
+    /// One event's logs over the filter's blocks, in spans the node accepts.
+    async fn event_logs(&self, mut filter: LogFilter) -> Result<Vec<Log>, ChainError> {
+        let (from, to) = (filter.from, filter.to);
         let mut out = Vec::new();
         let mut span = FIRST_SPAN;
         let mut next = from;
         while next <= to {
             let end = to.min(next.saturating_add(span - 1));
-            let filter = LogFilter::new(address, vec![event], next, end);
+            (filter.from, filter.to) = (next, end);
             match self.rpc.logs(&filter).await {
                 Ok(logs) => {
                     out.extend(logs);
@@ -85,6 +75,7 @@ fn too_wide(e: &RpcError) -> bool {
 mod tests {
     use super::super::testing::MockRpc;
     use super::*;
+    use crate::id::Address;
 
     #[tokio::test]
     async fn a_refused_span_is_read_in_halves() {
@@ -99,7 +90,7 @@ mod tests {
             .await
             .unwrap_or_else(|_| unreachable!());
         let logs = chain
-            .logs_between(at, &[[1; 32]], 0, 40_000_000)
+            .logs(&LogFilter::new(at, vec![[1; 32]], 0, 40_000_000))
             .await
             .unwrap_or_default();
         assert_eq!(
@@ -119,7 +110,7 @@ mod tests {
             .await
             .unwrap_or_else(|_| unreachable!());
         let logs = chain
-            .logs_between(at, &[[1; 32], [2; 32]], 0, 10)
+            .logs(&LogFilter::new(at, vec![[1; 32], [2; 32]], 0, 10))
             .await
             .unwrap_or_default();
         let order: Vec<_> = logs
@@ -136,6 +127,9 @@ mod tests {
             message: m.to_owned(),
         };
         assert!(too_wide(&node("query exceeds max block range 10000")));
+        assert!(too_wide(&node(
+            "invalid params: Block range too large: maximum 55000 blocks"
+        )));
         assert!(too_wide(&RpcError::Malformed("response too large")));
         assert!(!too_wide(&node("execution reverted")));
         assert!(!too_wide(&RpcError::Timeout));

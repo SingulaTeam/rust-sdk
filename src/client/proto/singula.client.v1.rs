@@ -3,7 +3,7 @@
 pub struct ClientMessage {
     #[prost(
         oneof = "client_message::Message",
-        tags = "1, 2, 4, 5, 6, 7, 8, 10, 11, 15, 16, 17, 18, 19, 20, 21"
+        tags = "1, 2, 5, 6, 7, 8, 10, 11, 15, 16, 17, 18, 19, 20, 21"
     )]
     pub message: ::core::option::Option<client_message::Message>,
 }
@@ -15,8 +15,6 @@ pub mod client_message {
         Auth(super::ClientAuth),
         #[prost(message, tag = "2")]
         SessionRequest(super::SessionRequest),
-        #[prost(message, tag = "4")]
-        SessionEnd(super::SessionEnd),
         #[prost(message, tag = "5")]
         Pong(super::Pong),
         #[prost(message, tag = "6")]
@@ -101,10 +99,6 @@ pub struct SessionRequest {
     /// "RU"|"CN"|"IR"|"default" — request a specific cover preset
     #[prost(string, tag = "4")]
     pub region_hint: ::prost::alloc::string::String,
-    /// Ed25519 public key that signs this session's SessionEnd, so the session
-    /// can be ended over any stream. Must be freshly generated per session.
-    #[prost(bytes = "vec", tag = "7")]
-    pub checkpoint_public_key: ::prost::alloc::vec::Vec<u8>,
     /// Set when the client reaches this node through another proxy rather than
     /// dialling it directly — the exit leg of a multi-hop chain.
     ///
@@ -132,55 +126,32 @@ pub struct SessionRequest {
     /// picked every node could steer its clients onto nodes it works with.
     #[prost(uint64, tag = "11")]
     pub node_star_id: u64,
-    /// The right the session opens on (internal/settlement): the day's slot, and
-    /// the signature proving the sender holds its key. Required; the stream needs
-    /// no other credential, and the session is kept by LedgerPing.
+    /// The right the session opens on: the day's slot, and the signature
+    /// proving the sender holds its key. Required; the stream needs no other
+    /// credential, and the session is kept by LedgerPing.
     #[prost(message, optional, tag = "12")]
     pub ledger: ::core::option::Option<LedgerAccess>,
 }
 /// LedgerAccess opens a session on a right.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LedgerAccess {
-    /// The right, as a segment record (internal/settlement): an anonymous
-    /// right — a Semaphore proof, at a position of the chain's history, that a
-    /// paid slot delegated the day to a key — or a wallet right, the Orbit
-    /// owner's signature delegating a slot without a commitment. The key names
-    /// its signature scheme; Ed25519 is the only one today.
+    /// The right, as a record: u8 9 ‖ u64 window ‖ nullifier ‖ root ‖ x ‖ y ‖
+    /// tagCommit ‖ proof 8×32 — a SingulaRight(32) proof that a live subscriber leaf
+    /// delegated the day to the P-256 key (x, y) and the tag key behind
+    /// tagCommit — or u8 10 ‖ u64 window ‖ u64 tokenId ‖ u32 slot ‖ x ‖ y ‖
+    /// tagCommit ‖ u64 notAfter ‖ sig 65, the Orbit owner's EIP-712 grant of a
+    /// slot without a commitment: the very inputs DirectSettlement takes.
     #[prost(bytes = "vec", tag = "1")]
     pub right: ::prost::alloc::vec::Vec<u8>,
     /// The challenge from LedgerChallenge on this stream; single use, short-lived.
     #[prost(bytes = "vec", tag = "2")]
     pub challenge: ::prost::alloc::vec::Vec<u8>,
-    /// 64 bytes: Ed25519 by the right's key over the 32-byte ledgerd.OpenDigest —
+    /// 64 bytes by the right's key over the 32-byte ledgerd.OpenDigest —
     /// SHA-256("singula-open-v1" ‖ chainId ‖ domain ‖ challenge ‖ cp_star_id ‖
-    /// session_public_key), domain the settlement contract's. Binds the session
-    /// to this CP and to the key the credentials are sealed to.
+    /// session_public_key), domain the settlement contract's: r ‖ s of P-256
+    /// with s at most n/2, the digest signed as it is. Binds the session to
+    /// this CP and to the key the credentials are sealed to.
     #[prost(bytes = "vec", tag = "3")]
-    pub signature: ::prost::alloc::vec::Vec<u8>,
-}
-/// SessionEnd notifies CP that client is ending session.
-///
-/// A session is ended by the stream that opened it, or by its own key:
-/// `signature` is the Ed25519 key named in SessionRequest.checkpoint_public_key
-/// over
-///
-/// keccak256("singula-end-v1" ‖ session_uuid (36 ASCII bytes)
-/// ‖ final_bytes_uploaded (u64 BE) ‖ final_bytes_downloaded (u64 BE)
-/// ‖ timestamp (i64 BE, Unix seconds))
-///
-/// over any stream, signed in or not. The Control Plane answers a signed end
-/// with SessionEndResult.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct SessionEnd {
-    #[prost(string, tag = "1")]
-    pub session_uuid: ::prost::alloc::string::String,
-    #[prost(int64, tag = "2")]
-    pub final_bytes_uploaded: i64,
-    #[prost(int64, tag = "3")]
-    pub final_bytes_downloaded: i64,
-    #[prost(int64, tag = "4")]
-    pub timestamp: i64,
-    #[prost(bytes = "vec", tag = "5")]
     pub signature: ::prost::alloc::vec::Vec<u8>,
 }
 /// Pong responds to Ping from CP.
@@ -193,7 +164,7 @@ pub struct Pong {
 pub struct ControlPlaneMessage {
     #[prost(
         oneof = "control_plane_message::Message",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 13, 17, 19, 20, 21, 22, 23, 24"
     )]
     pub message: ::core::option::Option<control_plane_message::Message>,
 }
@@ -225,8 +196,6 @@ pub mod control_plane_message {
         RegisterCommitmentResult(super::RegisterCommitmentResult),
         #[prost(message, tag = "17")]
         ListNodesResult(super::ListNodesResult),
-        #[prost(message, tag = "18")]
-        SessionEndResult(super::SessionEndResult),
         #[prost(message, tag = "19")]
         FaucetResult(super::FaucetResult),
         #[prost(message, tag = "20")]
@@ -240,16 +209,6 @@ pub mod control_plane_message {
         #[prost(message, tag = "24")]
         LedgerSessionStatus(super::LedgerSessionStatus),
     }
-}
-/// SessionEndResult answers a signed SessionEnd.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct SessionEndResult {
-    #[prost(string, tag = "1")]
-    pub session_uuid: ::prost::alloc::string::String,
-    #[prost(bool, tag = "2")]
-    pub success: bool,
-    #[prost(string, tag = "3")]
-    pub error_message: ::prost::alloc::string::String,
 }
 /// AuthResult is sent after ClientAuth.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -803,40 +762,52 @@ pub struct LedgerChallenge {
     #[prost(uint64, tag = "4")]
     pub cp_star_id: u64,
 }
-/// LedgerPing is a session's checkpoint: the client-signed ping and, beside it,
-/// the traffic the CP uses in real time (idle rules, closing a session that
-/// carries traffic without growing). Traffic is not signed and is not paid
-/// by.
+/// LedgerPing keeps a session: the client-signed ping, and beside it what the
+/// CP needs and the chain never sees.
 ///
-/// The ping names the session's CP — the one it was opened at — and only that
-/// CP acknowledges it. Another CP takes it and passes it on unacknowledged:
-/// on time a ping is paid without an acknowledgement.
+/// `ping` is u8 11 ‖ u64 window ‖ the 245 bytes DirectSettlement takes
+/// (id ‖ node ‖ cp ‖ tags 36 ‖ timeHash ‖ key index 0 ‖ x ‖ y ‖ r ‖ s): the
+/// tags of every 5-minute block of the session so far, its own block's
+/// included, and keccak256(k_r ‖ u64 time). Pings go every third of the
+/// network's blockGap (20 seconds at its default), only to the session's own
+/// CP, the one it was opened at. `time` is the ping's time, which the CP checks
+/// against its clock and the time hash; `tag_key` is the right's tag key k_r,
+/// which the CP checks against the right's commitment and keeps. The CP
+/// acknowledges a block once it held the session's pings over the whole of it.
+/// Every block pinged over is paid, whether or not traffic flowed.
 ///
-/// `right` carries a new day's right into a running session: the first ping of
-/// a window goes with that window's right, and the tunnel stays up across
-/// midnight. The ping's signature by the right's key is what proves the client
-/// holds it, so no challenge is needed. Totals start from zero under the new
-/// right; the session keeps its id.
+/// The client signs no session, so it names the session beside the ping:
+/// `session_uuid` ties the receipts to the session on its node.
+///
+/// `right` carries a new window's right into a running session: the first
+/// ping of a window goes with that window's right, and the tunnel stays up
+/// across midnight. The ping's signature by the right's key is what proves the
+/// client holds it, so no challenge is needed. A ping just after midnight
+/// still completes the old window's last block.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LedgerPing {
     #[prost(string, tag = "1")]
     pub request_id: ::prost::alloc::string::String,
-    /// segment record of the ping
+    /// the ping's record
     #[prost(bytes = "vec", tag = "2")]
     pub ping: ::prost::alloc::vec::Vec<u8>,
-    /// since the session began
-    #[prost(uint64, tag = "3")]
-    pub bytes_up: u64,
-    #[prost(uint64, tag = "4")]
-    pub bytes_down: u64,
-    /// segment record of the ping's right, when it is new to the session
+    /// the ping's right's record, when it is new to the session
     #[prost(bytes = "vec", tag = "5")]
     pub right: ::prost::alloc::vec::Vec<u8>,
+    /// the session the ping is for
+    #[prost(string, tag = "6")]
+    pub session_uuid: ::prost::alloc::string::String,
+    /// the ping's time, which its time hash hides on chain
+    #[prost(int64, tag = "7")]
+    pub time: i64,
+    /// the right's tag key k_r, at least with its first ping here
+    #[prost(bytes = "vec", tag = "8")]
+    pub tag_key: ::prost::alloc::vec::Vec<u8>,
 }
 /// LedgerAck answers a LedgerPing. `ack` is the session's CP's acknowledgement
-/// of the ping — its signer's promise to publish it in time — as a segment
-/// record; the same receipt goes to the session's node. A client checks it
-/// against the CP's signer on chain, and moves to another CP when its CP
+/// of the blocks the ping completed — its signer's promise to publish them in
+/// time — as a record (u8 12); the same receipt goes to the session's node.
+/// A client checks it against the CP's signer on chain, and moves to another CP when its CP
 /// stops acknowledging: the node closes a session whose receipts stop coming.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LedgerAck {
@@ -847,7 +818,7 @@ pub struct LedgerAck {
     pub ping_hash: ::prost::alloc::vec::Vec<u8>,
     #[prost(string, tag = "5")]
     pub error: ::prost::alloc::string::String,
-    /// empty when this CP does not acknowledge the ping; error says why
+    /// empty when this CP does not acknowledge the ping; error says why, if
     #[prost(bytes = "vec", tag = "7")]
     pub ack: ::prost::alloc::vec::Vec<u8>,
 }
@@ -863,11 +834,12 @@ pub struct LedgerSessionStatusRequest {
 /// open, and if it closed, why — so the client can reopen at once, move to
 /// another CP, or pick another node.
 ///
-/// reason, when closed: "no_pings", "right_ended", "pings_not_growing",
-/// "idle", "overlap" (closed by a CP); "node_not_growing" (the node's
-/// watchdog), "shared_credentials" (the node saw its credentials used from
-/// several places), "expired" or "terminated" (closed by the node). Empty with
-/// state UNKNOWN when this CP never held it.
+/// reason, when closed: "no_pings" or "right_ended" (closed by a CP);
+/// "node_not_growing" (the node's watchdog), "shared_credentials" (the node
+/// saw its credentials used from more places than the network allows),
+/// "traffic_limit" (the session kept over the network's sustained rate for
+/// longer than it allows), "expired" or "terminated" (closed by the node).
+/// Empty with state UNKNOWN when this CP never held it.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LedgerSessionStatus {
     #[prost(string, tag = "1")]
@@ -878,11 +850,6 @@ pub struct LedgerSessionStatus {
     pub state: i32,
     #[prost(string, tag = "4")]
     pub reason: ::prost::alloc::string::String,
-    /// The latest ping held here: its total, and when this CP first held it.
-    #[prost(uint64, tag = "5")]
-    pub total: u64,
-    #[prost(int64, tag = "6")]
-    pub last: i64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

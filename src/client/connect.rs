@@ -1,8 +1,8 @@
 //! The whole client, in a few calls.
 //!
-//! [`Singula`] holds what every call needs — the chain, the prover, the
-//! store — and runs the protocol's steps in the order they must happen:
-//! identity before proof, the day's right before the session it opens.
+//! [`Singula`] holds what every call needs — the chain and the store — and
+//! runs the protocol's steps in the order they must happen: identity before
+//! proof, the day's right before the session it opens.
 //! [`Singula::connect`] ends with a running [`Connection`]: tunnel settings
 //! to hand to the engine, and a task that keeps the session by pings on the
 //! day's right until it is closed.
@@ -16,29 +16,26 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 
-use super::connection::{Connection, Timing, TrafficMeter};
+use super::connection::{Connection, Timing};
 use super::governance::{GovernanceAction, Participant};
 use super::pinger::{self, OnRight};
 use super::records::Records;
-use super::relay::{Activated, MAX_SLOTS, Minted};
-use super::rights::{JournalState, Slot, SlotLease};
+use super::relay::{Activated, Minted};
+use super::rights::{PROVING_KEYS, Rights};
 use super::session::{NotOpened, SessionRequest};
+use super::slots::{Slot, SlotLease, Slots};
 use super::store::Store;
 use super::time::{SystemTime, TimeSource};
 use super::wallet::{PersonalMessage, Wallet, sign_message_checked};
 use super::{ClientError, ControlPlaneClient, Country, TunnelSettings, WalletAuth};
-use crate::chain::{Chain, Payment, Rpc, TokenId, TxHash};
+use crate::chain::{Chain, DirectSettlement, Payment, Rpc, TokenId, TxHash};
 use crate::id::{Epoch, StarId, UnixTime};
-use crate::zk::{Identity, Prover};
+use crate::zk::Identity;
 
 /// How long a Control Plane has to answer when one is being chosen.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A subscriber's identities in the set, one per registered slot, each with
-/// its slot number. Never empty.
-pub(super) type Identities = Arc<[(u8, Arc<Identity>)]>;
-
-/// The SDK's whole client: chain, prover and store, shared by every call.
+/// The SDK's whole client: chain and store, shared by every call.
 ///
 /// Cheap to clone; clones share everything.
 pub struct Singula<R, S> {
@@ -47,14 +44,17 @@ pub struct Singula<R, S> {
 
 pub(super) struct Inner<R, S> {
     pub(super) chain: Chain<R>,
-    pub(super) prover: Prover,
     pub(super) store: S,
     /// Control Planes reached at an address of the application's choosing
     /// rather than the one they published.
     pinned: Mutex<HashMap<StarId, ControlPlaneClient>>,
     time: Mutex<Arc<dyn TimeSource>>,
-    /// The journal's reads from the chain, and the day's rights.
-    pub(super) journal: tokio::sync::Mutex<JournalState>,
+    /// Where proving keys the crate does not carry are downloaded from.
+    proving_keys: Mutex<Arc<str>>,
+    /// Which slots are taken.
+    pub(super) slots: Slots,
+    /// The rights made, and what making them reads from the chain.
+    pub(super) rights: tokio::sync::Mutex<Rights>,
 }
 
 impl<R, S> Clone for Singula<R, S> {
@@ -78,9 +78,9 @@ pub enum Access {
     /// that joined the set with no commitment. The wallet signs once per
     /// slot for a key on this device; no proof is made.
     ///
-    /// Not private: a wallet right names its Orbit and slot, and the
-    /// journal's published segments show every node and Control Plane the
-    /// Orbit used, and for how long. Use it where that is acceptable — an
+    /// Not private: a wallet right names its Orbit and slot, and what is
+    /// settled on chain shows every node and Control Plane the Orbit used,
+    /// and for how long. Use it where that is acceptable — an
     /// operator's own devices, a service account — and anonymous access
     /// everywhere else.
     Wallet,
@@ -114,6 +114,8 @@ struct Attempt<'a, W> {
     cp: &'a ControlPlaneClient,
     options: &'a ConnectOptions,
     window: Epoch,
+    /// The settlement that pays for the window.
+    settlement: DirectSettlement,
 }
 
 /// What [`Singula::connect`] should open.
@@ -207,16 +209,17 @@ impl ConnectOptions {
 }
 
 impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
-    /// A client over `chain`, proving with `prover`, remembering in `store`.
-    pub fn new(chain: Chain<R>, prover: Prover, store: S) -> Self {
+    /// A client over `chain`, remembering in `store`.
+    pub fn new(chain: Chain<R>, store: S) -> Self {
         Self {
             inner: Arc::new(Inner {
                 chain,
-                prover,
                 store,
                 pinned: Mutex::new(HashMap::new()),
                 time: Mutex::new(Arc::new(SystemTime)),
-                journal: tokio::sync::Mutex::new(JournalState::default()),
+                proving_keys: Mutex::new(PROVING_KEYS.into()),
+                slots: Slots::default(),
+                rights: tokio::sync::Mutex::new(Rights::default()),
             }),
         }
     }
@@ -243,6 +246,37 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(source);
         self
+    }
+
+    /// Downloads proving keys the crate does not carry from `template`
+    /// rather than [`PROVING_KEYS`]: a mirror, for networks that block
+    /// GitHub. `{hash}` in it stands for the key's SHA-256 in lowercase hex.
+    ///
+    /// A key is needed once a network moves its anonymous rights to a key
+    /// set up after this release, and downloaded once: it is kept in the
+    /// store. Whatever the source, a key is checked against the hash the
+    /// chain names before it is used. The download goes straight to the
+    /// source, outside any tunnel: the source sees this machine's address
+    /// once per key.
+    #[must_use]
+    pub fn with_proving_keys(self, template: impl Into<String>) -> Self {
+        *self
+            .inner
+            .proving_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = template.into().into();
+        self
+    }
+
+    /// Where proving keys are downloaded from.
+    pub(super) fn proving_keys(&self) -> Arc<str> {
+        Arc::clone(
+            &self
+                .inner
+                .proving_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Now, by the time source.
@@ -358,34 +392,6 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         let identity = Identity::from_signature(&format!("0x{}", crate::hex::lower(&signature.0)));
         records.keep_identity(wallet.address(), &identity).await?;
         Ok(Arc::new(identity))
-    }
-
-    /// The wallet's identities in the subscriber set: one per slot of its
-    /// Orbit, all derived from the one signature [`identity`](Self::identity)
-    /// asks for.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::NotRegistered`] if none of them is in the set,
-    /// and as [`identity`](Self::identity).
-    pub async fn identities<W: Wallet>(&self, wallet: &W) -> Result<Identities, ClientError> {
-        let base = self.identity(wallet).await?;
-        let group = self.inner.chain.subscriber_group().await?;
-        let mut registered = Vec::new();
-        for slot in 0..MAX_SLOTS {
-            let identity = if slot == 0 {
-                Arc::clone(&base)
-            } else {
-                Arc::new(base.for_slot(slot))
-            };
-            if group.index_of(identity.commitment()).is_some() {
-                registered.push((slot, identity));
-            }
-        }
-        if registered.is_empty() {
-            return Err(ClientError::NotRegistered);
-        }
-        Ok(registered.into())
     }
 
     /// The wallet's sign-in to `cp`: the one kept, or a fresh one.
@@ -519,47 +525,40 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
             .await
     }
 
-    /// Opens a session and keeps it by pings on the day's right, with the
-    /// traffic `meter` counts, until the returned [`Connection`] is closed.
+    /// Opens a session and keeps it by pings on the day's right until the
+    /// returned [`Connection`] is closed.
     ///
     /// The Control Plane is the one asked for, or else the healthy ones in
     /// the order they answer, past those to
     /// [`avoid`](ConnectOptions::avoid): one not admitting new sessions now
     /// passes the request to the next.
     ///
+    /// The right is proved against the subscriber tree with a term of the
+    /// slot's that covers the window, or, for a slot without an identity,
+    /// granted by the wallet once per slot and device.
+    ///
     /// # Errors
     ///
     /// Returns [`ClientError::NotRegistered`] if anonymous access is asked
-    /// for and none of the wallet's slots is a member for the whole day,
+    /// for and none of the wallet's slots has a term that covers the window,
     /// [`ClientError::NoWalletSlot`] if wallet access is asked for and none
-    /// of the wallet's Orbits has a slot without a commitment,
-    /// [`ClientError::NotAdmitting`] if no Control Plane admits,
+    /// of the wallet's Orbits has a slot without an identity that lasts the
+    /// window, [`ClientError::NotAdmitting`] if no Control Plane admits,
     /// [`ClientError::NodeAnswer`] if the node's answer does not check out,
-    /// and any error of the steps along the way.
-    pub async fn connect<W: Wallet, M: TrafficMeter>(
+    /// [`ClientError::ProvingKey`] if the window's proving key cannot be
+    /// had, and any error of the steps along the way.
+    pub async fn connect<W: Wallet>(
         &self,
         wallet: &W,
         options: ConnectOptions,
-        meter: M,
     ) -> Result<Connection, ClientError> {
-        let window = self
-            .window_at(self.now(), Duration::ZERO)
-            .ok_or(ClientError::Mismatch("the protocol has not started"))?;
-        let (slots, exhausted): (Vec<Slot>, fn() -> ClientError) = match options.access {
-            Access::Anonymous => (
-                self.identities(wallet)
-                    .await?
-                    .iter()
-                    .map(|(slot, identity)| Slot::Anon {
-                        slot: *slot,
-                        identity: Arc::clone(identity),
-                    })
-                    .collect(),
-                || ClientError::NotRegistered,
-            ),
-            Access::Wallet => (self.wallet_slots(wallet, window).await?, || {
-                ClientError::NoWalletSlot
-            }),
+        let (window, settlement) = self.today().await?;
+        let slots = self
+            .slots_for(wallet, options.access, &settlement, window)
+            .await?;
+        let exhausted: fn() -> ClientError = match options.access {
+            Access::Anonymous => || ClientError::NotRegistered,
+            Access::Wallet => || ClientError::NoWalletSlot,
         };
         let mut candidates = match options.control_plane {
             Some(star) => Candidates::one(self.control_plane(star).await?),
@@ -572,11 +571,10 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
                 cp: &cp,
                 options: &options,
                 window,
+                settlement,
             };
             match self.open_on_a_slot(&attempt, &slots, exhausted).await {
-                Ok(opened) => {
-                    return Ok(pinger::start(self.clone(), opened, meter, options.timing));
-                }
+                Ok(opened) => return Ok(pinger::start(self.clone(), opened, options.timing)),
                 Err(ClientError::NotAdmitting) => not_admitting = true,
                 Err(e) => return Err(e),
             }
@@ -586,6 +584,44 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         } else {
             ClientError::NoControlPlane
         })
+    }
+
+    /// How many of `wallet`'s slots can carry a session with `access` now:
+    /// how many sessions it can hold at once, this device's and others'.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::NotRegistered`] or [`ClientError::NoWalletSlot`]
+    /// as [`connect`](Self::connect) would, and any error reading the chain.
+    pub async fn slots<W: Wallet>(&self, wallet: &W, access: Access) -> Result<usize, ClientError> {
+        let (window, settlement) = self.today().await?;
+        Ok(self
+            .slots_for(wallet, access, &settlement, window)
+            .await?
+            .len())
+    }
+
+    /// The window now, and the settlement that settles it.
+    async fn today(&self) -> Result<(Epoch, DirectSettlement), ClientError> {
+        let window = self
+            .window_at(self.now(), Duration::ZERO)
+            .ok_or(ClientError::Mismatch("the protocol has not started"))?;
+        Ok((window, self.settlement(window).await?))
+    }
+
+    /// The slots of `wallet` that can carry a session with `access` on
+    /// `window`.
+    async fn slots_for<W: Wallet>(
+        &self,
+        wallet: &W,
+        access: Access,
+        settlement: &DirectSettlement,
+        window: Epoch,
+    ) -> Result<Vec<Slot>, ClientError> {
+        match access {
+            Access::Anonymous => self.anon_slots(wallet, settlement, window).await,
+            Access::Wallet => self.wallet_slots(wallet, settlement, window).await,
+        }
     }
 
     /// Opens a session at `attempt`'s Control Plane on one of `slots`.
@@ -600,13 +636,11 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         let mut tried = HashSet::new();
         loop {
             // Given back when dropped: by an error here, or a cancelled call.
-            let (lease, slot) = self
-                .take_slot(slots, attempt.window, &tried, exhausted)
-                .await?;
+            let (lease, slot) = self.take_slot(slots, attempt.window, &tried, exhausted)?;
             tried.insert(lease.slot());
             match self.open_on_slot(attempt, lease, slot).await {
                 Ok(opened) => return Ok(opened),
-                // Its Orbit ends during the day: another slot may not.
+                // Its term does not cover the window: another slot's may.
                 Err(ClientError::NotRegistered | ClientError::NoWalletSlot) => {}
                 Err(e) => return Err(e),
             }
@@ -621,10 +655,10 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         lease: SlotLease,
         slot: Slot,
     ) -> Result<OnRight, ClientError> {
-        self.wallet_key(attempt.wallet, &slot, attempt.window)
-            .await?;
-        let day = self.day_right(&slot, attempt.window).await?;
         let params = self.inner.chain.journal_params()?;
+        self.wallet_grant(attempt.wallet, &slot, attempt.window)
+            .await?;
+        let day = self.day(&attempt.settlement, &slot, attempt.window).await?;
         let request = SessionRequest::on_right(day.right.clone(), Arc::clone(&day.key), params);
         let session = attempt
             .cp

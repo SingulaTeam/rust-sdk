@@ -3,7 +3,7 @@
 //! A client trusts the chain for the facts no Control Plane may vouch for
 //! itself: who runs which Star and with which signer key, where Control
 //! Planes say they can be reached, who holds a subscription, and which
-//! commitments make up the anonymity set. [`Chain`] reads them through the
+//! leaves make up the subscriber tree. [`Chain`] reads them through the
 //! `SingulaProtocol` directory, starting from a [`Network`]'s one fixed
 //! address and an [`Rpc`] endpoint the application chose.
 //!
@@ -24,9 +24,10 @@
 
 pub(crate) mod contracts;
 mod deployment;
+mod direct;
 pub mod front;
 #[cfg(feature = "http")]
-mod http;
+pub(crate) mod http;
 mod journal;
 mod logs;
 mod payments;
@@ -34,7 +35,6 @@ mod rpc;
 #[cfg(feature = "client")]
 mod signing;
 mod stars;
-mod subscribers;
 mod subscriptions;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -45,9 +45,10 @@ use alloy_primitives::U256;
 use alloy_sol_types::SolCall;
 
 pub use deployment::{Clock, Contracts, Deployment, Network};
+pub use direct::{BLOCK_GAP_DEFAULT, DirectSettlement, Registration, SubscriberLeaves};
 #[cfg(feature = "http")]
 pub use http::HttpRpc;
-pub use journal::{ACK_LAG_DEFAULT, ChainHistory};
+pub use journal::ACK_LAG_DEFAULT;
 pub use payments::{GasOp, Payment, fee_ceiling};
 pub use rpc::{Block, Header, Log, LogFilter, Rpc, RpcError};
 pub use stars::{ControlPlane, Role, Star};
@@ -88,10 +89,10 @@ pub enum ChainError {
     /// A contract returned a value outside what the protocol allows.
     #[error("{0} returned a value out of range")]
     OutOfRange(&'static str),
-    /// The chain's history does not hold together: it was read from too
-    /// late a block, or a log is missing.
-    #[error("the chain's history does not hold together: {0}")]
-    History(#[from] crate::journal::HistoryError),
+    /// The node's answers for one block do not agree with each other: it
+    /// is not answering for that block, or not honestly.
+    #[error("the RPC node's answers about {0} do not agree")]
+    Inconsistent(&'static str),
 }
 
 impl<R: Rpc> Chain<R> {
@@ -285,9 +286,7 @@ fn unix_time(seconds: u64, method: &'static str) -> Result<UnixTime, ChainError>
 #[cfg(test)]
 mod tests {
 
-    use super::contracts::{
-        ICPEndpointRegistry, IStarRegistry, ISubscriberRegistry, ISubscriptionNFT,
-    };
+    use super::contracts::{ICPEndpointRegistry, IStarRegistry, ISubscriptionNFT};
     use super::testing::MockRpc;
     use super::*;
     use crate::id::{Epoch, StarId};
@@ -336,8 +335,20 @@ mod tests {
         send(&Chain::connect(mock(), SEPOLIA));
         send(&chain.star(StarId(1)));
         send(&chain.control_planes());
-        send(&chain.subscriber_commitments());
         send(&chain.subscriptions(Address([0; 20])));
+        let direct = DirectSettlement {
+            address: Address([1; 20]),
+            from: Epoch(1),
+            subscribers: Address([2; 20]),
+            clock: Address([3; 20]),
+            verifiers: Address([4; 20]),
+        };
+        send(&chain.direct_settlement());
+        send(&chain.window_end(&direct, Epoch(1)));
+        send(&chain.proving_key_hash(&direct, Epoch(1)));
+        send(&chain.block_gap());
+        send(&chain.subscriber_leaves(&direct, 0));
+        send(&chain.registrations(&direct, TokenId(1)));
     }
 
     #[tokio::test]
@@ -469,70 +480,6 @@ mod tests {
             (StarId(1), "cp1.example", Some(443))
         );
         assert_eq!(cps[1].port, None, "port 0 means the default");
-    }
-
-    #[tokio::test]
-    async fn reads_the_whole_set_against_one_block() {
-        let mut rpc = mock();
-        let registry = addr(SUBSCRIBERS);
-        let total = 1_203u64;
-        let leaf = |i: u64| U256::from(i * 3 + 1);
-        rpc.answer(
-            registry,
-            &ISubscriberRegistry::totalCommitmentsCall {},
-            &U256::from(total),
-        );
-        for start in (0..total).step_by(500) {
-            let page: Vec<U256> = (start..total.min(start + 500)).map(leaf).collect();
-            rpc.answer(
-                registry,
-                &ISubscriberRegistry::commitmentsSliceCall {
-                    start: U256::from(start),
-                    count: U256::from(500),
-                },
-                &page,
-            );
-        }
-        let chain = Chain::connect(rpc, SEPOLIA).await.expect("connects");
-        let set = chain.subscriber_commitments().await.expect("reads");
-        assert_eq!(set.len(), 1_203);
-        assert_eq!(set[1_202], leaf(1_202).to_be_bytes::<32>());
-        let seen = chain
-            .rpc()
-            .blocks_seen
-            .lock()
-            .expect("not poisoned")
-            .clone();
-        // The directory reads used the newest block; every page used one fixed block.
-        assert!(
-            seen[2..].iter().all(|b| *b == Block::Number(1_000)),
-            "{seen:?}"
-        );
-        assert_eq!(seen.len(), 2 + 1 + 3);
-    }
-
-    #[tokio::test]
-    async fn notices_a_short_page() {
-        let mut rpc = mock();
-        let registry = addr(SUBSCRIBERS);
-        rpc.answer(
-            registry,
-            &ISubscriberRegistry::totalCommitmentsCall {},
-            &U256::from(3),
-        );
-        rpc.answer(
-            registry,
-            &ISubscriberRegistry::commitmentsSliceCall {
-                start: U256::ZERO,
-                count: U256::from(500),
-            },
-            &vec![U256::from(1), U256::from(2)],
-        );
-        let chain = Chain::connect(rpc, SEPOLIA).await.expect("connects");
-        assert!(matches!(
-            chain.subscriber_commitments().await,
-            Err(ChainError::Decode("commitmentsSlice"))
-        ));
     }
 
     #[tokio::test]
