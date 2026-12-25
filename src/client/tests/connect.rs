@@ -2,6 +2,7 @@
 //! `testing`.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use alloy_primitives::{FixedBytes, U256};
@@ -13,7 +14,9 @@ use super::super::testing::{
     self, CP, ManualTime, MockCp, NODE, NODE_ADDRESS, addr, alloy, window, window_start,
 };
 use super::super::wallet::{LocalWallet, Wallet as _};
-use super::super::{ClientError, ConnectOptions, Connection, EndReason, Event, Singula, Timing};
+use super::super::{
+    ClientError, ConnectOptions, Connection, EndReason, Event, SessionRequest, Singula, Timing,
+};
 use super::{member, setup_rpc};
 use crate::chain::contracts::{
     IDirectSettlement, IJournalSettlement, IRightVerifiers, IServiceClock, ISingulaRightVerifier,
@@ -211,6 +214,17 @@ fn answer_the_tree(rpc: &mut MockRpc, anon: u8) {
     }
 }
 
+/// What `cp` answers for the session `id`: its state and why it closed.
+fn status(cp: &MockCp, id: &str) -> (i32, String) {
+    let s = cp.state();
+    s.ledger.statuses.get(id).cloned().unwrap_or_default()
+}
+
+/// Whether the client ended the session `id` at `cp`.
+fn ended(cp: &MockCp, id: &str) -> bool {
+    status(cp, id) == (2, "client_ended".to_owned())
+}
+
 /// Pings every tick.
 fn quick() -> Timing {
     Timing::new(Duration::from_millis(100))
@@ -277,7 +291,8 @@ async fn pings_every_block_of_the_session_and_its_blocks_are_acknowledged() {
         assert_eq!(first.ping.tags.len(), 1, "the current block");
     }
 
-    // Two blocks on, the one between is whole and acknowledged.
+    // Two blocks on, the one it pinged in is acknowledged, and the one it
+    // was away for is not.
     time.set(UnixTime(at(window(), 5 * block() + 10)));
     until(
         &mut conn,
@@ -298,6 +313,7 @@ async fn pings_every_block_of_the_session_and_its_blocks_are_acknowledged() {
         (NODE, NODE_ADDRESS)
     );
     conn.close().await;
+    assert!(ended(&cp_state, &id), "{:?}", status(&cp_state, &id));
 }
 
 #[tokio::test]
@@ -339,6 +355,7 @@ async fn crosses_midnight_with_the_last_block_then_the_new_right() {
         );
     }
     conn.close().await;
+    assert!(ended(&cp_state, &id), "signed by the new right's key");
 }
 
 #[tokio::test]
@@ -497,7 +514,7 @@ async fn second_control_plane(
 }
 
 #[tokio::test]
-async fn refuses_a_nodes_answer_it_cannot_check_and_keeps_the_right() {
+async fn ends_a_session_whose_node_it_cannot_check_and_keeps_the_right() {
     let wallet = LocalWallet::random();
     let (cp_state, singula, _) = singula(&wallet, 1, at(window(), 1_000)).await;
     let options = || ConnectOptions::new().control_plane(CP);
@@ -512,7 +529,9 @@ async fn refuses_a_nodes_answer_it_cannot_check_and_keeps_the_right() {
         "{refused:?}"
     );
 
-    // The window's right is kept: the next session opens on it, unproved.
+    // Its session is over, and the window's right is kept: the next session
+    // opens on it, unproved.
+    assert!(ended(&cp_state, "8f14e45f-ceea-467f-a8d5-000000000001"));
     cp_state.state().unsigned_credentials = false;
     let conn = singula
         .connect(&wallet, options())
@@ -558,27 +577,31 @@ async fn an_unacknowledged_session_ends_before_its_node_would_close_it() {
         let id = conn.id().to_string();
         until_pinged(&cp_state, |p| p.session_uuid == id).await;
 
-        // The session's Control Plane stops acknowledging whole blocks.
+        // The session's Control Plane stops acknowledging blocks.
         cp_state.state().ledger.acks = failing;
         time.set(UnixTime(at(window(), 4 * block() + 10)));
         until(&mut conn, |e| matches!(e, Event::PingFailed { .. })).await;
 
-        // A block gap short of the acknowledgement lag, the client gives up
-        // on it, before the node would close the session.
-        time.set(UnixTime(at(window(), 3 * block() + 850)));
+        // Six minutes without an acknowledgement, the client gives up on it,
+        // a minute before the node would close the session.
+        time.set(UnixTime(at(window(), 3 * block() + 359)));
+        until(&mut conn, |e| matches!(e, Event::PingFailed { .. })).await;
+        time.set(UnixTime(at(window(), 3 * block() + 360)));
         assert_eq!(
             end_of(&mut conn).await,
             EndReason::Unacknowledged { control_plane: CP },
             "{failing:?}"
         );
 
-        // Reconnecting around it opens at the other.
+        // Reconnecting around it opens at the other, on the same right, once
+        // the session is over at the first.
         let options = ConnectOptions::new().avoid(CP).timing(quick());
         let conn = singula
             .connect(&wallet, options)
             .await
             .expect("connects elsewhere");
         assert_eq!(conn.control_plane(), other_star);
+        assert!(ended(&cp_state, &id), "{failing:?}");
         conn.close().await;
     }
 }
@@ -589,22 +612,138 @@ async fn ends_when_the_network_closes_it_and_leaves_a_busy_slot() {
     let (cp_state, singula, _) = singula(&wallet, 2, at(window(), 1_000)).await;
     let options = || ConnectOptions::new().control_plane(CP).timing(quick());
     let mut conn = singula.connect(&wallet, options()).await.expect("connects");
-    // Another device holds the slot: this session's blocks go
-    // unacknowledged, and its node closes it.
-    cp_state
-        .state()
-        .ledger
-        .statuses
-        .insert(conn.id().to_string(), (2, "node_not_growing".into()));
+    // Another device opened a session on the slot at the same moment, through
+    // another Control Plane, and was first.
+    cp_state.state().ledger.give_way(conn.id());
     assert_eq!(
         end_of(&mut conn).await,
-        EndReason::ClosedByNetwork(CloseReason::NodeNotGrowing)
+        EndReason::ClosedByNetwork(CloseReason::RightInUse)
     );
 
     // The next session takes the other slot.
     let next = singula.connect(&wallet, options()).await.expect("connects");
     assert_eq!(singula.inner.rights.lock().await.days_made(), 2);
     next.close().await;
+}
+
+#[tokio::test]
+async fn takes_another_slot_when_another_device_is_on_one() {
+    let wallet = LocalWallet::random();
+    let (cp_state, singula, _) = singula(&wallet, 2, at(window(), 1_000)).await;
+    let options = || ConnectOptions::new().control_plane(CP).timing(quick());
+
+    // Another device derives the same right for the first slot, and opens a
+    // session on it.
+    let today = Epoch(window());
+    let settlement = singula.settlement(today).await.expect("reads");
+    let slots = singula.usable_slots(&wallet, &settlement, today).await;
+    let slot = &slots.expect("slots")[0];
+    let day = singula.day(&settlement, slot, today).await.expect("proves");
+    let params = singula.chain().journal_params().expect("known");
+    let cp = singula.control_plane(CP).await.expect("pinned");
+    let request = SessionRequest::on_right(day.right, Arc::clone(&day.key), params);
+    let theirs = cp
+        .open_session(singula.chain(), request)
+        .await
+        .expect("opens");
+
+    let ours = singula
+        .connect(&wallet, options())
+        .await
+        .expect("connects on the other slot");
+
+    // Both slots carry a session now, one here and one there.
+    let third = singula.connect(&wallet, options()).await;
+    assert!(matches!(third, Err(ClientError::RightInUse)), "{third:?}");
+
+    // Theirs over, its slot is free here too.
+    cp.end_session(params, &day.key, theirs.id())
+        .await
+        .expect("ends");
+    let next = singula.connect(&wallet, options()).await.expect("connects");
+    next.close().await;
+    ours.close().await;
+
+    // Too many sessions in a row on every slot is said as such.
+    cp_state.state().ledger.openings_allowed = false;
+    let limited = singula.connect(&wallet, options()).await;
+    assert!(
+        matches!(limited, Err(ClientError::RateLimited)),
+        "{limited:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_follows_another_waits_for_its_slot() {
+    let wallet = LocalWallet::random();
+    let (cp_state, singula, _) = singula(&wallet, 1, at(window(), 1_000)).await;
+    let options = || ConnectOptions::new().control_plane(CP).timing(quick());
+
+    // The first is dropped, or closed without waiting, and the next asked for
+    // at once: it opens when the first has ended.
+    for wait in [false, true] {
+        let first = singula.connect(&wallet, options()).await.expect("connects");
+        let id = first.id().to_string();
+        if wait {
+            tokio::spawn(first.close());
+        } else {
+            drop(first);
+        }
+        let next = singula
+            .connect(&wallet, options())
+            .await
+            .expect("waits for the slot");
+        assert!(ended(&cp_state, &id), "{:?}", status(&cp_state, &id));
+        next.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_session_can_end_without_a_word() {
+    let wallet = LocalWallet::random();
+    let (cp_state, singula, time) = singula(&wallet, 1, at(window(), 1_000)).await;
+    let options = || ConnectOptions::new().control_plane(CP).timing(quick());
+    let conn = singula.connect(&wallet, options()).await.expect("connects");
+    let id = conn.id().to_string();
+    conn.close_within(Duration::ZERO).await;
+    assert_eq!(
+        status(&cp_state, &id).0,
+        1,
+        "its Control Plane was not told"
+    );
+
+    // Nor is it told of one the client gave up on, if the application lets go
+    // of it so at once.
+    cp_state.state().ledger.free_all();
+    let mut conn = singula.connect(&wallet, options()).await.expect("connects");
+    let id = conn.id().to_string();
+    cp_state.state().ledger.deaf = true;
+    time.set(UnixTime(at(window(), 1_360)));
+    assert_eq!(
+        end_of(&mut conn).await,
+        EndReason::Unacknowledged { control_plane: CP }
+    );
+    conn.close_within(Duration::ZERO).await;
+    cp_state.state().ledger.deaf = false;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(
+        status(&cp_state, &id).0,
+        1,
+        "its Control Plane was not told"
+    );
+}
+
+#[tokio::test]
+async fn ends_when_its_control_plane_knows_the_session_no_more() {
+    let wallet = LocalWallet::random();
+    let (cp_state, singula, _) = singula(&wallet, 1, at(window(), 1_000)).await;
+    let options = ConnectOptions::new().control_plane(CP).timing(quick());
+    let mut conn = singula.connect(&wallet, options).await.expect("connects");
+    cp_state.state().ledger.statuses.clear();
+    assert_eq!(
+        end_of(&mut conn).await,
+        EndReason::Unacknowledged { control_plane: CP }
+    );
 }
 
 #[tokio::test]
@@ -671,15 +810,18 @@ async fn one_wallets_slots_are_apart_from_anothers() {
         owner,
     };
     let today = Epoch(window());
-    let take = |owner| singula.take_slot(&[slot(owner)], today, &HashSet::new());
-    let first = take(wallet.address()).expect("free");
-    assert!(matches!(
-        take(wallet.address()),
-        Err(ClientError::NoFreeSlot)
-    ));
-    take(Address([9; 20])).expect("the other wallet's first slot is free");
+    let take = async |owner| {
+        singula
+            .take_slot(&[slot(owner)], today, &HashSet::new())
+            .await
+    };
+    let first = take(wallet.address()).await.expect("free");
+    assert!(take(wallet.address()).await.is_none());
+    take(Address([9; 20]))
+        .await
+        .expect("the other wallet's first slot is free");
     drop(first);
-    take(wallet.address()).expect("free again");
+    take(wallet.address()).await.expect("free again");
 }
 
 /// Every long-running call can be spawned on a multi-threaded runtime, as an

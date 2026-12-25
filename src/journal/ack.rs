@@ -36,7 +36,8 @@ pub struct Ack {
     pub node: StarId,
     /// The Control Plane acknowledging it.
     pub cp: StarId,
-    /// The tags of the session's blocks the Control Plane saw whole.
+    /// The tags of the session's blocks that are over and had a ping in
+    /// them.
     pub acked: Tags,
     /// The time hash of the ping acknowledged.
     pub time_hash: [u8; 32],

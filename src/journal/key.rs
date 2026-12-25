@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use super::ping::{Ping, SignedPing};
 use super::{Encoder, JournalParams, SCHEME_P256};
-use crate::id::{Epoch, StarId};
+use crate::id::{Epoch, SessionId, StarId};
 
 /// The salt of the derivation, naming it and its version.
 const SALT: &[u8] = b"singula-right-key-v3";
@@ -223,6 +223,13 @@ impl RightKey {
         self.sign(&open_digest(params, challenge, cp, session_public_key))
     }
 
+    /// The signature that ends `session` at Control Plane `cp`, `r ‖ s`; see
+    /// [`end_digest`]. The key is that of the right the session pings under.
+    #[must_use]
+    pub fn sign_end(&self, params: JournalParams, session: &SessionId, cp: StarId) -> [u8; 64] {
+        self.sign(&end_digest(params, session, cp))
+    }
+
     /// `r ‖ s` over a 32-byte digest the caller computed, low `s`.
     fn sign(&self, digest: &[u8; 32]) -> [u8; 64] {
         let signature: Signature = self
@@ -260,6 +267,18 @@ pub fn open_digest(
         .bytes(challenge)
         .u64(cp.0)
         .bytes(session_public_key);
+    <Sha256 as sha2::Digest>::digest(e.into_bytes()).into()
+}
+
+/// What a right's key signs to end `session` at Control Plane `cp`:
+///
+/// ```text
+/// SHA-256("singula-end-v1" ‖ chainId ‖ domain ‖ the session's 16 bytes ‖ cp)
+/// ```
+#[must_use]
+pub fn end_digest(params: JournalParams, session: &SessionId, cp: StarId) -> [u8; 32] {
+    let mut e = Encoder::tagged("singula-end-v1");
+    e.params(params).bytes(&session.to_bytes()).u64(cp.0);
     <Sha256 as sha2::Digest>::digest(e.into_bytes()).into()
 }
 
@@ -357,6 +376,23 @@ mod tests {
         let key = RightKey::generate();
         let signature = key.sign_open(p, &[3; 32], StarId(7), b"session key");
         let digest = open_digest(p, &[3; 32], StarId(7), b"session key");
+        assert!(key.public_key().verify(&digest, &signature));
+    }
+
+    #[test]
+    fn the_end_signature_is_over_the_pinned_digest() {
+        // Computed by the Control Plane's own code.
+        let p = params(421_614).with_domain([0xab; 32]);
+        let session = SessionId::from_bytes(std::array::from_fn(|i| {
+            u8::try_from(i + 1).unwrap_or_default()
+        }));
+        let digest = end_digest(p, &session, StarId(8));
+        assert_eq!(
+            hex::encode(digest),
+            "adfb91d9c15bb0c73f11699a2e84888abdc0da8eb7a5103eddfcc548fe0bcd93"
+        );
+        let key = RightKey::generate();
+        let signature = key.sign_end(p, &session, StarId(8));
         assert!(key.public_key().verify(&digest, &signature));
     }
 

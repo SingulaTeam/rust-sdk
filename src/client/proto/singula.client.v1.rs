@@ -3,7 +3,7 @@
 pub struct ClientMessage {
     #[prost(
         oneof = "client_message::Message",
-        tags = "1, 2, 5, 6, 7, 8, 10, 11, 15, 16, 17, 18, 19, 20, 21"
+        tags = "1, 2, 5, 6, 7, 8, 10, 11, 15, 16, 17, 18, 19, 20, 21, 22"
     )]
     pub message: ::core::option::Option<client_message::Message>,
 }
@@ -41,6 +41,8 @@ pub mod client_message {
         LedgerPing(super::LedgerPing),
         #[prost(message, tag = "21")]
         LedgerSessionStatus(super::LedgerSessionStatusRequest),
+        #[prost(message, tag = "22")]
+        LedgerSessionEnd(super::LedgerSessionEnd),
     }
 }
 /// ClientAuth authenticates client using wallet signature.
@@ -162,7 +164,7 @@ pub struct Pong {
 pub struct ControlPlaneMessage {
     #[prost(
         oneof = "control_plane_message::Message",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 13, 17, 19, 20, 21, 22, 23, 24"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 13, 17, 19, 20, 21, 22, 23, 24, 25"
     )]
     pub message: ::core::option::Option<control_plane_message::Message>,
 }
@@ -206,6 +208,8 @@ pub mod control_plane_message {
         LedgerAck(super::LedgerAck),
         #[prost(message, tag = "24")]
         LedgerSessionStatus(super::LedgerSessionStatus),
+        #[prost(message, tag = "25")]
+        LedgerSessionEndResult(super::LedgerSessionEndResult),
     }
 }
 /// AuthResult is sent after ClientAuth.
@@ -771,8 +775,10 @@ pub struct LedgerChallenge {
 /// against its clock and the time hash; `tag_key` is the right's tag key k_r,
 /// which the CP checks against the right's commitment and keeps. Once a block
 /// is over, the CP acknowledges it if a ping came in it, whether or not traffic
-/// flowed. A block of a right in use on two nodes goes to the one it was used
-/// on first.
+/// flowed. A client that changed nodes in a block leaves it to each of them.
+///
+/// The first ping goes as soon as the credentials come: a session without one
+/// for a minute is closed, as is one whose pings stop for a minute.
 ///
 /// The client signs no session, so it names the session beside the ping:
 /// `session_uuid` ties the receipts to the session on its node.
@@ -820,6 +826,35 @@ pub struct LedgerAck {
     #[prost(bytes = "vec", tag = "7")]
     pub ack: ::prost::alloc::vec::Vec<u8>,
 }
+/// LedgerSessionEnd ends a session at once: its node stops serving it, and its
+/// right is free for another at every Control Plane. It goes to the session's
+/// own CP, on any stream. A client that says nothing is found gone a minute
+/// after its last ping.
+///
+/// `signature` is r ‖ s of the key of the right the session pings under, over
+/// SHA-256("singula-end-v1" ‖ u64 chainId ‖ domain ‖ the 16 bytes of
+/// session_uuid ‖ u64 cpStarId), low s.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LedgerSessionEnd {
+    #[prost(string, tag = "1")]
+    pub request_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub session_uuid: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub signature: ::prost::alloc::vec::Vec<u8>,
+}
+/// LedgerSessionEndResult answers a LedgerSessionEnd. error is empty once the
+/// session is not open here, whether this message closed it or it was closed
+/// before.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LedgerSessionEndResult {
+    #[prost(string, tag = "1")]
+    pub request_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub session_uuid: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub error: ::prost::alloc::string::String,
+}
 /// LedgerSessionStatusRequest: a client whose tunnel dropped asks why.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LedgerSessionStatusRequest {
@@ -832,7 +867,9 @@ pub struct LedgerSessionStatusRequest {
 /// open, and if it closed, why — so the client can reopen at once, move to
 /// another CP, or pick another node.
 ///
-/// reason, when closed: "no_pings" or "right_ended" (closed by a CP);
+/// reason, when closed: "no_pings", "right_ended", "client_ended" or
+/// "right_in_use" — an earlier session of the right is open at another CP —
+/// (closed by a CP);
 /// "node_not_growing" (the node's watchdog), "shared_credentials" (the node
 /// saw its credentials used from more places than the network allows),
 /// "expired" or "terminated" (closed by the node).
@@ -907,6 +944,10 @@ pub enum ErrorCode {
     /// nodes, or has receipts it acknowledged still to post. Ask another CP;
     /// sessions already open go on.
     NotAdmitting = 11,
+    /// The right has a live session, at this Control Plane or another: a right
+    /// carries one at a time. End that session, or open on another slot's right.
+    /// Too many sessions opened on one right in a row is RATE_LIMITED.
+    RightInUse = 12,
 }
 impl ErrorCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -925,6 +966,7 @@ impl ErrorCode {
             Self::RateLimited => "ERROR_CODE_RATE_LIMITED",
             Self::Internal => "ERROR_CODE_INTERNAL",
             Self::NotAdmitting => "ERROR_CODE_NOT_ADMITTING",
+            Self::RightInUse => "ERROR_CODE_RIGHT_IN_USE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -940,6 +982,7 @@ impl ErrorCode {
             "ERROR_CODE_RATE_LIMITED" => Some(Self::RateLimited),
             "ERROR_CODE_INTERNAL" => Some(Self::Internal),
             "ERROR_CODE_NOT_ADMITTING" => Some(Self::NotAdmitting),
+            "ERROR_CODE_RIGHT_IN_USE" => Some(Self::RightInUse),
             _ => None,
         }
     }

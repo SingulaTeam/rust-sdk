@@ -45,7 +45,8 @@ impl SessionRequest {
     ///
     /// The Control Plane learns that some paid slot connected today, and
     /// nothing else. The session is then kept by pings on five-minute blocks
-    /// ([`ControlPlaneClient::ping`]), and ends when they stop.
+    /// ([`ControlPlaneClient::ping`]), the first within a minute, until it is
+    /// ended ([`ControlPlaneClient::end_session`]) or they stop.
     pub fn on_right(right: Right, key: Arc<RightKey>, params: JournalParams) -> Self {
         Self {
             right: Box::new(right),
@@ -175,8 +176,9 @@ impl ControlPlaneClient {
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::Mismatch`] if the proof is not for this Control
-    /// Plane, [`ClientError::Untrusted`] if the answer names another node
+    /// Returns [`ClientError::RightInUse`] if the right has a live session,
+    /// [`ClientError::RateLimited`] if too many sessions opened on it in a
+    /// row, [`ClientError::Untrusted`] if the answer names another node
     /// than the one asked for or a Star that is not a node, an
     /// [`OpenError`](crate::OpenError) if the node's signature or encryption
     /// does not check out, and any error of the call or the chain read.
@@ -211,11 +213,15 @@ impl ControlPlaneClient {
             .await
             .map_err(NotOpened::refused)?;
 
-        // From here on the Control Plane has admitted the session.
+        // From here on the Control Plane has admitted the session, which holds
+        // the right: one the client refuses is ended.
         let (session, node, credentials) =
             match verify(chain, &keypair, request.node, &answer).await {
                 Ok(opened) => opened,
                 Err(error) => {
+                    if let Ok(id) = answer.session_uuid.parse() {
+                        self.end_or_leave(request.params, &request.key, &id).await;
+                    }
                     return Err(NotOpened {
                         error,
                         admitted: true,

@@ -13,7 +13,42 @@ granted to a device key are gone from the protocol, and from here with them:
 a slot needs an identity in the subscriber registry
 (`ControlPlaneClient::register_commitment`) to carry a session.
 
+A session ends the moment its client is done with it, and its slot is free for
+the next at once. A right carries one session at a time, at any Control Plane.
+Needs Control Planes that speak this version of the protocol.
+
+### Added
+
+- `ControlPlaneClient::end_session`, and what it signs: `RightKey::sign_end`
+  and `journal::end_digest`. `Connection::close`, dropping a `Connection`, and
+  a session the client gives up on all end it at its Control Plane; `connect`
+  waits for a slot whose session is ending.
+- `Connection::close_within`: ends a session telling its Control Plane for a
+  limited time, or not at all, for a session opened through a tunnel that is
+  going or gone.
+- `ClientError::RightInUse`: a right has a live session on another device.
+  `connect` tries the subscription's other slots first.
+  `ClientError::RateLimited`: too many sessions opened in a row.
+- `CloseReason::ClientEnded` and `CloseReason::RightInUse`.
+- `client::PING_EVERY`: a session pings every 20 seconds.
+
+### Changed
+
+- A block is acknowledged once it is over if a ping came in it. A connection
+  ends as `Unacknowledged` after 6 minutes without an acknowledgement, or when
+  its Control Plane knows of the session no more.
+- One ping takes at most 10 seconds, and one that failed is followed by the
+  next in 5. The first goes as soon as the session opens.
+- Past midnight a session keeps pinging on the old right while the new one is
+  proved.
+- `Connection::close` returns a future that need not be awaited for the session
+  to end.
+
 ### Breaking
+
+- `Chain::ack_lag`, `Chain::block_gap`, `chain::ACK_LAG_DEFAULT` and
+  `chain::BLOCK_GAP_DEFAULT` are gone: these are no longer parameters of the
+  network.
 
 - `client::Access` and `ConnectOptions::access` are gone: `connect` always
   proves the right. `Singula::slots` takes the wallet only.
@@ -139,7 +174,7 @@ release speaks only to Control Planes that settle directly.
 
 Right keys are Ed25519, and every key and signature in a record names its
 scheme, so a later scheme is a new value rather than a new format. Control
-Planes from singula-star f243d1e on read both formats; earlier ones do not
+Planes released with it read both formats; earlier ones do not
 read this release's records.
 
 ### Breaking

@@ -35,9 +35,12 @@
 //!    checking them against the signer [`Address`] the node registered on
 //!    chain.
 //! 4. While the session runs, sign a [`journal::Ping`] of the tags of its
-//!    five-minute blocks so far every third of the network's block gap, and
+//!    five-minute blocks so far every 20 seconds, the first at once, and
 //!    check each [`journal::Ack`] against the Control Plane's signer on
-//!    chain. The session ends when its pings stop.
+//!    chain.
+//! 5. Done, sign the session's end ([`journal::RightKey::sign_end`]). A
+//!    session that is not ended closes a minute after its last ping, and
+//!    holds its right until then.
 //!
 //! A wallet signs in with a [`SignInMessage`] to buy and activate Orbits.
 

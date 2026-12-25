@@ -6,6 +6,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::session::Session;
+use super::slots::Closing;
 use super::{ClientError, TunnelSettings};
 use crate::id::{SessionId, StarId};
 use crate::journal::{Ack, CloseReason};
@@ -13,12 +14,18 @@ use crate::journal::{Ack, CloseReason};
 /// How many events wait for the application before the oldest are dropped.
 pub(super) const EVENT_BUFFER: usize = 32;
 
+/// How often a session pings. The network closes a session a minute after its
+/// last ping, so two in a row may be lost at this pace.
+pub const PING_EVERY: Duration = Duration::from_secs(20);
+
+/// How long a closed connection tries to tell its Control Plane.
+pub(super) const TELL_WITHIN: Duration = Duration::from_secs(15);
+
 /// How often a connection pings.
 ///
-/// A connection pings every third of the network's block gap, as the
-/// network sets it, or every [`ping_every`](Self::ping_every) if that is
-/// sooner. Every five-minute block the session pinged over whole is paid,
-/// whether traffic flowed or not.
+/// A connection pings every [`PING_EVERY`], or every
+/// [`ping_every`](Self::ping_every) if that is sooner. Every five-minute
+/// block with a ping in it is paid, whether traffic flowed or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Timing {
@@ -38,7 +45,7 @@ impl Default for Timing {
     /// At the network's pace.
     fn default() -> Self {
         Self {
-            ping_every: Duration::from_secs(5 * 60),
+            ping_every: PING_EVERY,
         }
     }
 }
@@ -48,8 +55,8 @@ impl Default for Timing {
 #[non_exhaustive]
 pub enum Event {
     /// The session's Control Plane acknowledged blocks of the window: its
-    /// signer, as registered on chain, vouches that the session was kept
-    /// over them whole.
+    /// signer, as registered on chain, vouches that the session was live in
+    /// them.
     Acknowledged {
         /// The window's blocks it has acknowledged for the session so far.
         blocks: u32,
@@ -77,15 +84,14 @@ pub enum EndReason {
     Closed,
     /// The network closed it, for this reason. Show it, and reconnect: a
     /// new session, which tries the subscription's other slots first when
-    /// the reason is [`CloseReason::NodeNotGrowing`].
+    /// the reason is [`CloseReason::RightInUse`] or
+    /// [`CloseReason::NodeNotGrowing`].
     ClosedByNetwork(CloseReason),
-    /// Its Control Plane stopped acknowledging its pings, and the node would
-    /// soon have closed it for want of receipts: another device's session
-    /// on the same slot does this, as does a Control Plane that fails.
-    /// Reconnect: the new session tries the subscription's other slots
-    /// first; if it ends the same way, reconnect through another Control
-    /// Plane — [`ConnectOptions::avoid`](super::ConnectOptions::avoid) this
-    /// one.
+    /// Its Control Plane stopped acknowledging its pings, or knows of the
+    /// session no more, and the node would soon have closed it for want of
+    /// receipts. Reconnect through another Control Plane —
+    /// [`ConnectOptions::avoid`](super::ConnectOptions::avoid) this one; the
+    /// new session tries the subscription's other slots first.
     Unacknowledged {
         /// The Control Plane that stopped.
         control_plane: StarId,
@@ -94,8 +100,9 @@ pub enum EndReason {
 
 /// An open session, kept alive in the background.
 ///
-/// Dropping it stops the background task, as [`close`](Self::close) does,
-/// without waiting for it.
+/// Dropping it ends the session, as [`close`](Self::close) does, without
+/// waiting for its Control Plane to hear of it: the background task sees to
+/// that while the runtime lives.
 #[derive(Debug)]
 pub struct Connection {
     id: SessionId,
@@ -103,8 +110,13 @@ pub struct Connection {
     control_plane: StarId,
     tunnel: TunnelSettings,
     events: mpsc::Receiver<Event>,
-    stop: Option<oneshot::Sender<()>>,
+    /// Stops the background task, which then tells the Control Plane for at
+    /// most as long as sent.
+    stop: Option<oneshot::Sender<Duration>>,
     task: Option<JoinHandle<()>>,
+    /// Tells a new session that waits for a slot this one's is about to be
+    /// free.
+    closing: Closing,
 }
 
 impl Connection {
@@ -114,8 +126,9 @@ impl Connection {
         parts: Parts,
         tunnel: TunnelSettings,
         events: mpsc::Receiver<Event>,
-        stop: oneshot::Sender<()>,
+        stop: oneshot::Sender<Duration>,
         task: JoinHandle<()>,
+        closing: Closing,
     ) -> Self {
         Self {
             id: parts.id,
@@ -125,6 +138,7 @@ impl Connection {
             events,
             stop: Some(stop),
             task: Some(task),
+            closing,
         }
     }
 
@@ -158,15 +172,43 @@ impl Connection {
         self.events.recv().await
     }
 
-    /// Stops pinging and waits for the background task to end. The network
-    /// closes the session once its pings stop; the blocks pinged over whole
-    /// are paid.
-    pub async fn close(mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+    /// Ends the session: its Control Plane is told, its node stops serving
+    /// it, and its slot is free for another session, here or on another
+    /// device.
+    ///
+    /// The session is over for this client as soon as this is called; the
+    /// future waits for the Control Plane to hear of it, some seconds at most
+    /// if it does not answer. A session whose Control Plane could not be told
+    /// is closed for its silence, a minute after its last ping. A
+    /// [`connect`](super::Singula::connect) called meanwhile waits for the
+    /// slot if it needs it.
+    pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
+        self.close_within(TELL_WITHIN)
+    }
+
+    /// [`close`](Self::close), giving up on telling the Control Plane after
+    /// `limit`; with a zero `limit`, without telling it at all.
+    ///
+    /// For a session opened through a tunnel that is about to go, or has
+    /// gone: a message after that would reach its Control Plane from this
+    /// device's own address. An application that chains nodes so that the
+    /// later ones' Control Planes never see that address ends their sessions
+    /// while the chain is up, last hop first, and with no message once it is
+    /// down.
+    pub fn close_within(mut self, limit: Duration) -> impl Future<Output = ()> + Send + 'static {
+        self.stop(limit);
+        let task = self.task.take();
+        async move {
+            if let Some(task) = task {
+                let _ = task.await;
+            }
         }
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+    }
+
+    fn stop(&mut self, limit: Duration) {
+        if let Some(stop) = self.stop.take() {
+            self.closing.begin();
+            let _ = stop.send(limit);
         }
     }
 }
@@ -191,8 +233,6 @@ impl Parts {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
+        self.stop(TELL_WITHIN);
     }
 }

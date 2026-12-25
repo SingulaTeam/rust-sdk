@@ -1,19 +1,21 @@
 //! The ledger as the test Control Plane keeps it: rights on P-256 keys,
-//! tag keys, pings on five-minute blocks, and the acknowledgements it signs
-//! for its own sessions' completed blocks — by the rules singula-star
-//! applies (`ledgerd/service_direct.go`, `store_direct.go`).
+//! tag keys, one session per right, pings on five-minute blocks, and the
+//! acknowledgements it signs for its own sessions' blocks once they are over
+//! — by the rules the network's Control Planes apply. It closes no session
+//! for its silence: a test says so where it matters.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use k256::ecdsa::SigningKey;
 
 use super::{CHAIN_ID, CP};
 use crate::chain::testing::JOURNAL_SETTLEMENT;
 use crate::eth;
-use crate::id::{Address, Epoch, StarId, UnixTime};
+use crate::id::{Address, Epoch, SessionId, StarId, UnixTime};
 use crate::journal::{
     Ack, BLOCK_SECONDS, BLOCKS, JournalParams, Ping, PublicKey, RightId, SignedPing, TagKey, Tags,
-    open_digest,
+    end_digest, open_digest,
 };
 
 /// How far a ping's time may be from the Control Plane's clock.
@@ -28,10 +30,11 @@ struct Held {
     tag_commit: [u8; 32],
 }
 
-/// One of its own sessions: a right on a node.
+/// What a right used on a node.
+#[derive(Default)]
 struct Run {
-    /// When its blocks start to count: its first ping's arrival.
-    from: i64,
+    /// The blocks a ping came in.
+    pinged: BTreeSet<u16>,
     tags: Tags,
     acked: Tags,
 }
@@ -47,6 +50,23 @@ pub(in crate::client) enum Acks {
     Forged,
     /// With one for another ping than the one sent.
     OtherPing,
+}
+
+/// Why a session does not open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::client) enum NotAdmitted {
+    /// The request does not hold.
+    Bad(&'static str),
+    /// The right has a live session.
+    InUse,
+    /// Its sessions open too often.
+    TooOften,
+}
+
+impl From<&'static str> for NotAdmitted {
+    fn from(why: &'static str) -> Self {
+        Self::Bad(why)
+    }
 }
 
 /// A ping it took, as tests look at it.
@@ -71,6 +91,10 @@ pub(in crate::client) struct MockLedger {
     rights: HashMap<[u8; 32], Held>,
     tag_keys: HashMap<[u8; 32], TagKey>,
     runs: HashMap<([u8; 32], StarId), Run>,
+    /// The rights in use, at any Control Plane of the federation.
+    live: Arc<Mutex<HashSet<[u8; 32]>>>,
+    /// The rights each session here opened on or pinged under.
+    sessions: HashMap<String, Vec<[u8; 32]>>,
     seen: HashSet<[u8; 32]>,
     /// Every ping it took, in order.
     pub(in crate::client) pings: Vec<Taken>,
@@ -82,6 +106,10 @@ pub(in crate::client) struct MockLedger {
     pub(in crate::client) acks: Acks,
     /// Whether it admits new sessions.
     pub(in crate::client) admitting: bool,
+    /// Whether it leaves the end of a session unanswered.
+    pub(in crate::client) deaf: bool,
+    /// Whether a right may open one more session.
+    pub(in crate::client) openings_allowed: bool,
     /// The Control Plane its challenges name; this one unless a test lies.
     pub(in crate::client) challenge_names: Option<StarId>,
 }
@@ -99,12 +127,16 @@ impl MockLedger {
             rights: HashMap::new(),
             tag_keys: HashMap::new(),
             runs: HashMap::new(),
+            live: Arc::default(),
+            sessions: HashMap::new(),
             seen: HashSet::new(),
             pings: Vec::new(),
             opened: 0,
             statuses: HashMap::new(),
             acks: Acks::Signed,
             admitting: true,
+            deaf: false,
+            openings_allowed: true,
             challenge_names: None,
         }
     }
@@ -116,6 +148,7 @@ impl MockLedger {
             ..Self::new(self.window_start)
         };
         other.signers.clone_from(&self.signers);
+        other.live = Arc::clone(&self.live);
         other
     }
 
@@ -135,17 +168,18 @@ impl MockLedger {
         self.challenge_names.unwrap_or(self.me)
     }
 
-    /// Checks a session open on a right: its key's signature over the
-    /// challenge, this Control Plane and the session key.
+    /// Checks a session open on a right — its key's signature over the
+    /// challenge, this Control Plane and the session key — and holds the
+    /// right for it. Returns the right's id.
     pub(in crate::client) fn admit(
         &mut self,
         issued: Option<[u8; 32]>,
         access: &super::wire::LedgerAccess,
         session_key: &[u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<[u8; 32], NotAdmitted> {
         let issued = issued.ok_or("no challenge on this stream")?;
         if access.challenge != issued {
-            return Err("not this stream's challenge");
+            return Err("not this stream's challenge".into());
         }
         let (id, held) = Self::decode_right(&access.right)?;
         let digest = open_digest(self.params, &issued, self.me, session_key);
@@ -155,11 +189,71 @@ impl MockLedger {
             .try_into()
             .map_err(|_| "the open signature is not 64 bytes")?;
         if !held.key.verify(&digest, &signature) {
-            return Err("the open signature is not by the right's key");
+            return Err("the open signature is not by the right's key".into());
         }
+        if self.live().contains(&id) {
+            return Err(NotAdmitted::InUse);
+        }
+        if !self.openings_allowed {
+            return Err(NotAdmitted::TooOften);
+        }
+        self.live().insert(id);
         self.rights.insert(id, held);
         self.opened += 1;
-        Ok(())
+        Ok(id)
+    }
+
+    fn live(&self) -> std::sync::MutexGuard<'_, HashSet<[u8; 32]>> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Frees every right, as a minute of silence does.
+    pub(in crate::client) fn free_all(&mut self) {
+        self.live().clear();
+    }
+
+    /// Has another device's session on every right `session` uses, opened
+    /// before it: closes `session` for it.
+    pub(in crate::client) fn give_way(&mut self, session: &SessionId) {
+        self.statuses
+            .insert(session.to_string(), (2, "right_in_use".into()));
+    }
+
+    /// Notes the session its node opened on right `id`.
+    pub(in crate::client) fn track(&mut self, session: &SessionId, id: [u8; 32]) {
+        self.sessions.insert(session.to_string(), vec![id]);
+        self.statuses
+            .insert(session.to_string(), (1, String::new()));
+    }
+
+    /// Ends a session its client is done with, and frees its rights; says
+    /// what is wrong with the request, if anything.
+    pub(in crate::client) fn end(&mut self, session: &str, signature: &[u8]) -> &'static str {
+        if self.statuses.get(session).is_none_or(|s| s.0 != 1) {
+            return "";
+        }
+        let (Ok(id), Ok(signature)) = (
+            session.parse::<SessionId>(),
+            <[u8; 64]>::try_from(signature),
+        ) else {
+            return "not a session, or not a signature";
+        };
+        let digest = end_digest(self.params, &id, self.me);
+        let rights = self.sessions.get(session).cloned().unwrap_or_default();
+        let signed = |right: &[u8; 32]| {
+            self.rights
+                .get(right)
+                .is_some_and(|held| held.key.verify(&digest, &signature))
+        };
+        if !rights.iter().any(signed) {
+            return "the end signature is not by the session's right's key";
+        }
+        for right in &rights {
+            self.live().remove(right);
+        }
+        self.statuses
+            .insert(session.to_owned(), (2, "client_ended".into()));
+        ""
     }
 
     /// Takes a ping of a session, at `now` by its clock, and answers as a
@@ -190,12 +284,8 @@ impl MockLedger {
         now: i64,
         answer: &mut super::wire::LedgerAck,
     ) -> Result<Option<Ack>, &'static str> {
-        if self
-            .statuses
-            .get(&r.session_uuid)
-            .is_some_and(|(state, _)| *state == 2)
-        {
-            return Err("the session is closed");
+        if self.statuses.get(&r.session_uuid).is_none_or(|s| s.0 != 1) {
+            return Err("no such session is open here");
         }
         let signed = decode_ping(&r.ping).ok_or("ping: not a ping record")?;
         if !r.right.is_empty() {
@@ -246,24 +336,28 @@ impl MockLedger {
             with_tag_key: !r.tag_key.is_empty(),
             with_right: !r.right.is_empty(),
         });
-        let run = self.runs.entry((g.id.0, g.node)).or_insert(Run {
-            from: now,
-            tags: Tags::default(),
-            acked: Tags::default(),
-        });
+        if let Some(rights) = self.sessions.get_mut(&r.session_uuid) {
+            if !rights.contains(&g.id.0) {
+                rights.push(g.id.0);
+            }
+        }
+        self.live().insert(g.id.0);
+        let run = self.runs.entry((g.id.0, g.node)).or_default();
         if !run.tags.is_subset(&g.tags) {
             return Err("tags shrank");
         }
         run.tags = g.tags;
+        if block < BLOCKS {
+            run.pinged.insert(block);
+        }
         let mut acked = run.acked;
-        // The blocks wholly between the session's first ping and now that
-        // the ping names.
-        let whole = (0..BLOCKS).filter(|&b| {
-            let block_start = start + i64::from(b) * block_seconds();
-            block_start >= run.from && block_start + block_seconds() <= now
-        });
-        for t in whole
-            .filter_map(|b| kr.tag(b))
+        // The blocks that are over and had a ping in them.
+        let over = run
+            .pinged
+            .iter()
+            .filter(|&&b| start + i64::from(b + 1) * block_seconds() <= now);
+        for t in over
+            .filter_map(|&b| kr.tag(b))
             .filter(|&t| g.tags.contains(t))
         {
             acked = union(acked, t);

@@ -511,8 +511,12 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
     /// # Errors
     ///
     /// Returns [`ClientError::NotRegistered`] if none of the wallet's slots
-    /// has a term that covers the window, [`ClientError::NotAdmitting`] if no
-    /// Control Plane admits, [`ClientError::NodeAnswer`] if the node's answer does not check out,
+    /// has a term that covers the window, [`ClientError::NoFreeSlot`] if each
+    /// carries one of this client's sessions, [`ClientError::RightInUse`] if
+    /// other devices' sessions are on the rest,
+    /// [`ClientError::RateLimited`] if sessions opened on them too often,
+    /// [`ClientError::NotAdmitting`] if no Control Plane admits,
+    /// [`ClientError::NodeAnswer`] if the node's answer does not check out,
     /// [`ClientError::ProvingKey`] if the window's proving key cannot be
     /// had, and any error of the steps along the way.
     pub async fn connect<W: Wallet>(
@@ -569,24 +573,37 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
 
     /// Opens a session at `attempt`'s Control Plane on one of `slots`.
     /// Slots another device was found on today are tried last; a slot that
-    /// has no right for the day passes to the next.
+    /// has no right for the day, or whose right is in use on another device
+    /// or opened sessions too often, passes to the next.
     async fn open_on_a_slot(
         &self,
         attempt: &Attempt<'_>,
         slots: &[Slot],
     ) -> Result<OnRight, ClientError> {
         let mut tried = HashSet::new();
-        loop {
-            // Given back when dropped: by an error here, or a cancelled call.
-            let (lease, slot) = self.take_slot(slots, attempt.window, &tried)?;
-            tried.insert(lease.slot());
+        let mut refused = ClientError::NoFreeSlot;
+        // The lease is given back when dropped: by an error here, or a
+        // cancelled call.
+        while let Some((lease, slot)) = self.take_slot(slots, attempt.window, &tried).await {
+            let key = lease.slot();
+            tried.insert(key);
             match self.open_on_slot(attempt, lease, slot).await {
                 Ok(opened) => return Ok(opened),
-                // Its term does not cover the window: another slot's may.
-                Err(ClientError::NotRegistered) => {}
+                Err(e @ ClientError::RightInUse) => {
+                    self.slot_busy(key, attempt.window);
+                    refused = e;
+                }
+                // Its term does not cover the window: another slot's may. A
+                // slot that could carry a session, only not now, says more.
+                Err(e @ (ClientError::NotRegistered | ClientError::RateLimited)) => {
+                    if !matches!(refused, ClientError::RightInUse | ClientError::RateLimited) {
+                        refused = e;
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
+        Err(refused)
     }
 
     /// Opens a session at `attempt`'s Control Plane on the right of `slot`,
@@ -605,7 +622,17 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
             .open(&self.inner.chain, attempt.options.shape(request))
             .await
             .map_err(not_opened)?;
-        let tunnel = TunnelSettings::decode(session.credentials())?;
+        let tunnel = match TunnelSettings::decode(session.credentials()) {
+            Ok(tunnel) => tunnel,
+            Err(e) => {
+                // The session is open, and no use to anyone.
+                attempt
+                    .cp
+                    .end_or_leave(params, &day.key, session.id())
+                    .await;
+                return Err(e);
+            }
+        };
         Ok(OnRight {
             session,
             tunnel,

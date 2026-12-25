@@ -1,7 +1,8 @@
 //! The journal: what a session on a right signs, what its Control Plane
 //! answers, and what the settlement contract checks and pays.
 //!
-//! A subscriber's slot buys one session at a time, every day. Each day the
+//! A subscriber's slot buys one session at a time, every day: a right with a
+//! live session opens no other, at any Control Plane. Each day the
 //! client shows that the slot is paid — a [`Right`] — and delegates the day
 //! to a [`RightKey`]. The settlement contract checks the right's proof, the
 //! pings its key signed, and the Control Plane's acknowledgements, and pays
@@ -31,17 +32,17 @@
 //!    session's blocks so far, the current block included, and the time,
 //!    hidden behind [`TagKey::time_hash`]. Pings go only to the session's
 //!    own Control Plane.
-//! 3. The Control Plane answers with an [`Ack`] of the blocks it saw whole,
-//!    signed by its signer; the client checks it against the signer
-//!    registered on chain.
-//!
-//! The client signs no close: the Control Plane closes the session when its
-//! pings stop, or the node does.
+//! 3. The Control Plane answers with an [`Ack`] of the blocks that are over
+//!    and had a ping in them, signed by its signer; the client checks it
+//!    against the signer registered on chain.
+//! 4. Done, the client signs the session's end ([`RightKey::sign_end`]),
+//!    which frees the right at once. A client that says nothing is found gone
+//!    a minute after its last ping.
 //!
 //! # Wire formats
 //!
 //! Every record and digest here is the one the settlement contract checks
-//! and `internal/direct` in singula-star writes, byte for byte: fixed-width
+//! and Control Planes write, byte for byte: fixed-width
 //! big-endian integers and 32-byte words, each signed message behind a tag
 //! that names it and its version. The tests check them against vectors
 //! computed by the contract.
@@ -56,7 +57,7 @@ mod tags;
 
 pub use ack::Ack;
 pub use ids::{Nullifier, RightId, right_scope};
-pub use key::{PublicKey, RightKey, open_digest};
+pub use key::{PublicKey, RightKey, end_digest, open_digest};
 pub use ping::{Ping, SignedPing};
 pub use right::{Right, right_message};
 pub use status::{CloseReason, SessionStatus};

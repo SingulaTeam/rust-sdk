@@ -4,9 +4,9 @@
 //! chain: key hashes, tag commitments and the tag permutation, two rights'
 //! proof messages, and pings whose digests the contract computed and whose
 //! signatures it checked, each with a Control Plane's acknowledgement.
-//! singula-star's `internal/direct` is checked against the same file.
+//! The network's Control Planes are checked against the same file.
 //! `direct-right.json` is a real proof for the vectors' device key, and
-//! `direct-records.json` the right record singula-star's Go encodes from it.
+//! `direct-records.json` the right record a Control Plane encodes from it.
 
 // The helpers below are part of the tests: a failed expectation in them is a
 // failed test, with its reason attached. `v` is the vectors, `c` a claim.

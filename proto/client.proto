@@ -45,8 +45,8 @@ message ClientMessage {
   // opened on a wallet sign-in. Every session opens on a right and is kept by
   // LedgerPing.
   reserved 3, 12;
-  // Formerly `session_end`, an end signed by a per-session key. A session
-  // ends when its pings stop: the Control Plane closes it, or its node does.
+  // Formerly `session_end`, an end signed by a per-session key; now
+  // LedgerSessionEnd, signed by the right's.
   reserved 4;
 
   oneof message {
@@ -65,6 +65,7 @@ message ClientMessage {
     LedgerChallengeRequest ledger_challenge = 19;
     LedgerPing ledger_ping = 20;
     LedgerSessionStatusRequest ledger_session_status = 21;
+    LedgerSessionEnd ledger_session_end = 22;
   }
 }
 
@@ -209,6 +210,7 @@ message ControlPlaneMessage {
     LedgerChallenge ledger_challenge = 22;
     LedgerAck ledger_ack = 23;
     LedgerSessionStatus ledger_session_status = 24;
+    LedgerSessionEndResult ledger_session_end_result = 25;
   }
 }
 
@@ -318,6 +320,10 @@ enum ErrorCode {
   // nodes, or has receipts it acknowledged still to post. Ask another CP;
   // sessions already open go on.
   ERROR_CODE_NOT_ADMITTING = 11;
+  // The right has a live session, at this Control Plane or another: a right
+  // carries one at a time. End that session, or open on another slot's right.
+  // Too many sessions opened on one right in a row is RATE_LIMITED.
+  ERROR_CODE_RIGHT_IN_USE = 12;
 }
 
 // SubscriptionStatus provides subscription updates.
@@ -662,8 +668,10 @@ message LedgerChallenge {
 // against its clock and the time hash; `tag_key` is the right's tag key k_r,
 // which the CP checks against the right's commitment and keeps. Once a block
 // is over, the CP acknowledges it if a ping came in it, whether or not traffic
-// flowed. A block of a right in use on two nodes goes to the one it was used
-// on first.
+// flowed. A client that changed nodes in a block leaves it to each of them.
+//
+// The first ping goes as soon as the credentials come: a session without one
+// for a minute is closed, as is one whose pings stop for a minute.
 //
 // The client signs no session, so it names the session beside the ping:
 // `session_uuid` ties the receipts to the session on its node.
@@ -701,6 +709,29 @@ message LedgerAck {
                         // anything is wrong (no error when there is no block to add)
 }
 
+// LedgerSessionEnd ends a session at once: its node stops serving it, and its
+// right is free for another at every Control Plane. It goes to the session's
+// own CP, on any stream. A client that says nothing is found gone a minute
+// after its last ping.
+//
+// `signature` is r ‖ s of the key of the right the session pings under, over
+// SHA-256("singula-end-v1" ‖ u64 chainId ‖ domain ‖ the 16 bytes of
+// session_uuid ‖ u64 cpStarId), low s.
+message LedgerSessionEnd {
+  string request_id = 1;
+  string session_uuid = 2;
+  bytes signature = 3;
+}
+
+// LedgerSessionEndResult answers a LedgerSessionEnd. error is empty once the
+// session is not open here, whether this message closed it or it was closed
+// before.
+message LedgerSessionEndResult {
+  string request_id = 1;
+  string session_uuid = 2;
+  string error = 3;
+}
+
 // LedgerSessionStatusRequest: a client whose tunnel dropped asks why.
 message LedgerSessionStatusRequest {
   string request_id = 1;
@@ -711,7 +742,9 @@ message LedgerSessionStatusRequest {
 // open, and if it closed, why — so the client can reopen at once, move to
 // another CP, or pick another node.
 //
-// reason, when closed: "no_pings" or "right_ended" (closed by a CP);
+// reason, when closed: "no_pings", "right_ended", "client_ended" or
+// "right_in_use" — an earlier session of the right is open at another CP —
+// (closed by a CP);
 // "node_not_growing" (the node's watchdog), "shared_credentials" (the node
 // saw its credentials used from more places than the network allows),
 // "expired" or "terminated" (closed by the node).

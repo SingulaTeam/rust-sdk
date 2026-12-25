@@ -11,10 +11,12 @@
 //!    its signer key on chain and decrypted.
 //! 3. [`ping`](ControlPlaneClient::ping) — while the session runs, the
 //!    tags of its five-minute blocks so far, answered with the session's
-//!    Control Plane's acknowledgement of the blocks it saw whole, or none.
+//!    Control Plane's acknowledgement of the blocks that are over, or none.
 //!    The acknowledgement is checked against its signer on chain.
-//! 4. [`session_status`](ControlPlaneClient::session_status) — why a session
-//!    closed, from any Control Plane.
+//! 4. [`end_session`](ControlPlaneClient::end_session) — done with it, which
+//!    frees its right for another session at once.
+//! 5. [`session_status`](ControlPlaneClient::session_status) — why a session
+//!    closed, from the Control Plane that opened it.
 //!
 //! Every call is its own short conversation: it opens the stream, says one
 //! thing, waits for the answer and closes. Nothing is held open between
@@ -64,7 +66,7 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 pub use account::{Health, NetworkInfo, SubscriptionInfo};
 pub use auth::{SIGN_IN_LIFETIME, WalletAuth, WalletAuthError};
 pub use connect::{ConnectOptions, Singula};
-pub use connection::{Connection, EndReason, Event, Timing};
+pub use connection::{Connection, EndReason, Event, PING_EVERY, Timing};
 pub use governance::{GovernanceAction, Participant, Vote};
 pub use journal::PingRequest;
 pub use nodes::{CountryNodes, NodeCandidate};
@@ -384,6 +386,17 @@ pub enum ClientError {
     /// another; [`Singula::connect`] does so by itself.
     #[error("the Control Plane admits no new sessions for now")]
     NotAdmitting,
+    /// The right has a live session already, on another device: a right
+    /// carries one at a time, across all Control Planes. From
+    /// [`Singula::connect`], every slot it could use is so taken. A device
+    /// that vanished without ending its session holds the right for about a
+    /// minute more; try again then.
+    #[error("the right has a live session already")]
+    RightInUse,
+    /// Too many of these in a row, such as sessions opened on one right. Try
+    /// again in a minute.
+    #[error("too many requests in a row; try again in a minute")]
+    RateLimited,
     /// The Control Plane admitted a session on `node`, and the client refused
     /// the node's answer: it did not check out against the chain. Try another
     /// node; this one, or the path to it, does not answer as it must.

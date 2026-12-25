@@ -35,6 +35,7 @@ use crate::id::{Address, SessionId, StarId, UnixTime};
 use crate::sign_in::SignInMessage;
 
 mod ledger;
+use ledger::NotAdmitted;
 pub(super) use ledger::{Acks, MockLedger, Taken as MockPing};
 
 /// The Control Plane's Star id.
@@ -307,6 +308,15 @@ impl MockCp {
                     reason,
                 })]
             }
+            In::LedgerSessionEnd(_) if self.state().ledger.deaf => Vec::new(),
+            In::LedgerSessionEnd(r) => {
+                let error = self.state().ledger.end(&r.session_uuid, &r.signature);
+                vec![Out::LedgerSessionEndResult(wire::LedgerSessionEndResult {
+                    request_id: r.request_id,
+                    session_uuid: r.session_uuid,
+                    error: error.into(),
+                })]
+            }
             In::RegisterCommitment(r) => self.register(*wallet, &r),
             In::ActivationRequest(r) => self.activate(*wallet, &r),
             In::MintRequest(r) => self.mint(*wallet, &r),
@@ -364,9 +374,18 @@ impl MockCp {
             .state()
             .ledger
             .admit(challenge, access, &r.session_public_key);
-        if let Err(why) = admitted {
-            return refuse(&r.request_id, why);
-        }
+        let right = match admitted {
+            Ok(right) => right,
+            Err(NotAdmitted::Bad(why)) => return refuse(&r.request_id, why),
+            Err(NotAdmitted::InUse) => {
+                let code = wire::ErrorCode::RightInUse;
+                return refuse_with(&r.request_id, code, "the right is in use");
+            }
+            Err(NotAdmitted::TooOften) => {
+                let code = wire::ErrorCode::RateLimited;
+                return refuse_with(&r.request_id, code, "too many sessions in a row");
+            }
+        };
         let Ok(client_key) = <[u8; 32]>::try_from(r.session_public_key.as_slice()) else {
             return refuse(&r.request_id, "session key");
         };
@@ -376,6 +395,7 @@ impl MockCp {
         let session: SessionId = format!("8f14e45f-ceea-467f-a8d5-{:012x}", s.sessions_opened)
             .parse()
             .expect("a session id");
+        s.ledger.track(&session, right);
         let credentials = VlessCredentials {
             uuid: session.to_string(),
             address: NODE_ADDRESS.into(),
