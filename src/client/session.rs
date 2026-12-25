@@ -20,7 +20,7 @@ use crate::session::{Credentials, SealedCredentials, SessionKeypair};
 /// # use singula::journal::{JournalParams, Right, RightKey};
 /// # use singula::{Address, StarId};
 /// # fn f(right: Right, key: Arc<RightKey>) -> Result<(), Box<dyn std::error::Error>> {
-/// let request = SessionRequest::on_right(right, key, JournalParams::new(421_614, Address([1; 20]), Address([2; 20])))
+/// let request = SessionRequest::on_right(right, key, JournalParams::new(421_614, Address([1; 20])))
 ///     .node(StarId(12))
 ///     .country("DE".parse()?);
 /// # let _ = request;
@@ -43,9 +43,8 @@ impl SessionRequest {
     /// A session on the day's `right` of one of the subscriber's slots,
     /// whose `key` signs the Control Plane's challenge.
     ///
-    /// On an anonymous right the Control Plane learns that some paid slot
-    /// connected today, and nothing else. A wallet right names its Orbit.
-    /// Either way the session is then kept by pings on five-minute blocks
+    /// The Control Plane learns that some paid slot connected today, and
+    /// nothing else. The session is then kept by pings on five-minute blocks
     /// ([`ControlPlaneClient::ping`]), and ends when they stop.
     pub fn on_right(right: Right, key: Arc<RightKey>, params: JournalParams) -> Self {
         Self {

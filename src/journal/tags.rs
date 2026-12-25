@@ -4,18 +4,13 @@ use std::fmt;
 
 use hkdf::Hkdf;
 use sha2::Sha256;
-use sha3::{Digest as _, Keccak256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use super::BLOCKS;
-use super::{Encoder, JournalParams};
+use super::{BLOCKS, Encoder, JournalParams, keccak};
 use crate::id::{Epoch, UnixTime};
 
-/// The salt of an anonymous right's tag key.
-const WINDOW_SALT: &[u8] = b"singula-tag-key-v1";
-
-/// The salt of a wallet grant's tag key.
-const GRANT_SALT: &[u8] = b"singula-grant-tag-key-v1";
+/// The salt of the derivation, naming it and its version.
+const SALT: &[u8] = b"singula-tag-key-v1";
 
 /// A right's tag key `k_r`: it permutes the window's block numbers into the
 /// tags the chain sees, and hides each ping's time behind a
@@ -23,61 +18,34 @@ const GRANT_SALT: &[u8] = b"singula-grant-tag-key-v1";
 /// [`commit`](Self::commit); the client gives the key itself to each
 /// Control Plane it opens a session through.
 ///
-/// An anonymous right's tag key is new every window ([`for_window`]). A
-/// wallet grant's is one for the slot ([`for_grant`]): every key the grant
-/// names must carry the same commitment, and a grant covers many windows.
+/// Each slot has a new one every window ([`for_window`](Self::for_window)):
 ///
 /// ```text
-/// anonymous  k_r = HKDF-SHA256(salt = "singula-tag-key-v1",
-///                              ikm = slot secret, info = chainId ‖ domain ‖ window)
-/// wallet     k_r = HKDF-SHA256(salt = "singula-grant-tag-key-v1",
-///                              ikm = slot secret, info = chainId ‖ domain ‖ tokenId ‖ u32 slot)
+/// k_r = HKDF-SHA256(salt = "singula-tag-key-v1",
+///                   ikm = slot secret, info = chainId ‖ domain ‖ window)
 /// ```
 ///
-/// with `chainId`, `window` and `tokenId` 8 bytes big-endian, 32 bytes of
-/// output.
+/// with `chainId` and `window` 8 bytes big-endian, 32 bytes of output.
 ///
 /// # Security
 ///
 /// Whoever holds the key reads the time of every ping made under it: which
 /// blocks a right used, and when each session began. Control Planes hold it
 /// for the sessions they carry; settlement evidence publishes it when a
-/// right was used in two places at once. A wallet grant's key covers every
-/// window of the grant, so what it exposes, it exposes for all of them. The
-/// key is wiped when dropped.
-///
-/// [`for_window`]: Self::for_window
-/// [`for_grant`]: Self::for_grant
+/// right was used in two places at once. The key is wiped when dropped.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct TagKey([u8; 32]);
 
 impl TagKey {
-    /// The tag key of an anonymous right of the slot whose secret is
+    /// The tag key of the right of the slot whose secret is
     /// `slot_secret`, for `window`.
     #[must_use]
     pub fn for_window(slot_secret: &[u8; 32], params: JournalParams, window: Epoch) -> Self {
         let mut info = Encoder::default();
         info.params(params).u64(window.0);
-        Self::derive(WINDOW_SALT, slot_secret, &info.into_bytes())
-    }
-
-    /// The tag key of the wallet grants of slot `slot` of Orbit `token`,
-    /// whose secret is `slot_secret`: the same for every grant of the slot,
-    /// on every device that derives it.
-    ///
-    /// A device without the wallet cannot derive it, and takes it from the
-    /// device that had the grant signed ([`from_bytes`](Self::from_bytes)).
-    #[must_use]
-    pub fn for_grant(slot_secret: &[u8; 32], params: JournalParams, token: u64, slot: u32) -> Self {
-        let mut info = Encoder::default();
-        info.params(params).u64(token).u32(slot);
-        Self::derive(GRANT_SALT, slot_secret, &info.into_bytes())
-    }
-
-    fn derive(salt: &[u8], slot_secret: &[u8; 32], info: &[u8]) -> Self {
         let mut key = Self([0; 32]);
-        Hkdf::<Sha256>::new(Some(salt), slot_secret)
-            .expand(info, &mut key.0)
+        Hkdf::<Sha256>::new(Some(SALT), slot_secret)
+            .expand(&info.into_bytes(), &mut key.0)
             .unwrap_or_else(|_| unreachable!("32 bytes are within HKDF-SHA256's output"));
         key
     }
@@ -89,8 +57,7 @@ impl TagKey {
     }
 
     /// The key's bytes: what a Control Plane is given with a session's
-    /// first ping, and what a device without the wallet is given with its
-    /// grant.
+    /// first ping.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -229,21 +196,13 @@ impl fmt::Debug for Tags {
     }
 }
 
-fn keccak(parts: &[&[u8]]) -> [u8; 32] {
-    parts
-        .iter()
-        .fold(Keccak256::new(), sha3::Digest::chain_update)
-        .finalize()
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::id::Address;
 
     fn params() -> JournalParams {
-        JournalParams::new(421_614, Address([1; 20]), Address([2; 20])).with_domain([0xab; 32])
+        JournalParams::new(421_614, Address([1; 20])).with_domain([0xab; 32])
     }
 
     #[test]
@@ -256,19 +215,12 @@ mod tests {
             hex::encode(window.as_bytes()),
             "fd1625dd5744c9ebe331947682a503a47f361dabf1a53fba7d2ee8ae60306205"
         );
-        let grant = TagKey::for_grant(&[7; 32], params(), 42, 3);
-        assert_eq!(
-            hex::encode(grant.as_bytes()),
-            "1e37774fea8c4434e3e81d129a7f61acb7b4454ab58f28e14abd0dc703f3179d"
-        );
     }
 
     #[test]
-    fn anonymous_keys_change_daily_and_a_grants_does_not() {
+    fn keys_change_daily() {
         let day = |w| *TagKey::for_window(&[7; 32], params(), Epoch(w)).as_bytes();
         assert_ne!(day(170), day(171));
-        let grant = |token| *TagKey::for_grant(&[7; 32], params(), token, 3).as_bytes();
-        assert_ne!(grant(42), grant(43), "another Orbit with the same identity");
     }
 
     #[test]

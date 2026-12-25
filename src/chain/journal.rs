@@ -27,8 +27,8 @@ pub const ACK_LAG_DEFAULT: Duration = Duration::from_secs(900);
 const ACK_LAG_RANGE: RangeInclusive<u64> = 300..=3600;
 
 impl<R: Rpc> Chain<R> {
-    /// What every receipt on this chain is signed under: the chain, the
-    /// settlement contract the directory names, and the directory itself.
+    /// What every receipt on this chain is signed under: the chain and
+    /// the settlement contract the directory names.
     ///
     /// # Errors
     ///
@@ -39,11 +39,7 @@ impl<R: Rpc> Chain<R> {
             self.deployment.contracts.journal_settlement,
             "JournalSettlement",
         )?;
-        Ok(JournalParams::new(
-            self.deployment.chain_id,
-            settlement,
-            self.network.directory,
-        ))
+        Ok(JournalParams::new(self.deployment.chain_id, settlement))
     }
 
     /// How long a node carries a session with no new acknowledged receipt

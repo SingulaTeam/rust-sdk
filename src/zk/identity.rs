@@ -180,19 +180,11 @@ impl Identity {
         RightKey::derive(&self.slot_secret(), params, window)
     }
 
-    /// The [`TagKey`] of this identity's anonymous right for `window`: a new
+    /// The [`TagKey`] of this identity's right for `window`: a new
     /// one every day. Every device holding the identity derives the same one.
     #[must_use]
     pub fn tag_key(&self, params: JournalParams, window: Epoch) -> TagKey {
         TagKey::for_window(&self.slot_secret(), params, window)
-    }
-
-    /// The [`TagKey`] of a wallet's grant of slot `slot` of Orbit `token`,
-    /// shared by every window and every device of the grant; call it on that
-    /// slot's identity, [`for_slot`](Self::for_slot).
-    #[must_use]
-    pub fn grant_tag_key(&self, params: JournalParams, token: u64, slot: u32) -> TagKey {
-        TagKey::for_grant(&self.slot_secret(), params, token, slot)
     }
 
     /// The 32 bytes the secret's hex spells: what the slot's keys derive from.
@@ -286,7 +278,7 @@ mod tests {
         let identity = Identity::from_secret(SECRET).expect("a valid secret");
         let mut bytes = [0u8; 32];
         bytes.copy_from_slice(&hex::decode(&SECRET[2..]).expect("hex"));
-        let params = JournalParams::new(421_614, crate::Address([1; 20]), crate::Address([2; 20]));
+        let params = JournalParams::new(421_614, crate::Address([1; 20]));
         let window = Epoch(170);
 
         assert_eq!(
@@ -296,10 +288,6 @@ mod tests {
         assert_eq!(
             identity.tag_key(params, window).commit(),
             TagKey::for_window(&bytes, params, window).commit()
-        );
-        assert_eq!(
-            identity.grant_tag_key(params, 42, 3).commit(),
-            TagKey::for_grant(&bytes, params, 42, 3).commit()
         );
         // Each slot has its own.
         assert_ne!(

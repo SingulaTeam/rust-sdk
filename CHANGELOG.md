@@ -6,6 +6,32 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-25
+
+Every session runs on a right proved anonymously. Rights an Orbit's owner
+granted to a device key are gone from the protocol, and from here with them:
+a slot needs an identity in the subscriber registry
+(`ControlPlaneClient::register_commitment`) to carry a session.
+
+### Breaking
+
+- `client::Access` and `ConnectOptions::access` are gone: `connect` always
+  proves the right. `Singula::slots` takes the wallet only.
+  `ClientError::NoWalletSlot` and `TypedData::wallet_grant` are gone.
+- `journal::Right` is the proved right itself, a struct in the place of
+  `AnonRight`; `Right::id` takes no parameters. `WalletRight`, `wallet_id`,
+  `wallet_key_digest`, `TagKey::for_grant` and `Identity::grant_tag_key` are
+  gone.
+- `JournalParams::new` takes the chain id and the settlement contract, and
+  `JournalParams::protocol` is gone.
+- Records a store kept under `wallet-grant/` are no longer read.
+
+### Fixed
+
+- A `Singula` used with two wallets keeps their slots apart. It named a slot
+  by its number alone, so one wallet's session or right for the day stood in
+  for the other's.
+
 ## [0.5.1] - 2026-12-16
 
 ### Fixed
@@ -443,7 +469,8 @@ The first release: the whole client side of the protocol.
 - `Subscription::starts_at`: subscriptions stack, and one activated while
   another still runs starts where it ends.
 
-[Unreleased]: https://github.com/SingulaTeam/rust-sdk/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/SingulaTeam/rust-sdk/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/SingulaTeam/rust-sdk/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.3.1...v0.4.0

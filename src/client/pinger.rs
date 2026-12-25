@@ -273,7 +273,7 @@ impl<R: Rpc + 'static, S: Store + 'static> Pinger<R, S> {
             .ok_or(ClientError::Mismatch("a block past the window's end"))?;
         let ping = Ping::new(
             self.window,
-            day.right.id(params),
+            day.right.id(),
             self.session.node(),
             self.admitting.star(),
             tags,

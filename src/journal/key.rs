@@ -103,11 +103,8 @@ impl fmt::Debug for PublicKey {
 /// [`Right`](super::Right), it signs the session opens and pings made under
 /// it.
 ///
-/// An anonymous right's key is [derived](Self::derive) from the slot's
-/// identity, so every device of a subscription derives the same key for the
-/// same slot and day. A wallet right's key is a device's own,
-/// [generated](Self::generate) once and kept: each device has the Orbit's
-/// owner delegate the slot to its key.
+/// It is [derived](Self::derive) from the slot's identity, so every device
+/// of a subscription derives the same key for the same slot and day.
 ///
 /// ```text
 /// prk = HKDF-Extract(salt = "singula-right-key-v3", ikm = slot secret)
@@ -134,7 +131,7 @@ impl fmt::Debug for PublicKey {
 /// # use singula::{Address, Epoch};
 /// # use singula::journal::JournalParams;
 /// # use singula::journal::RightKey;
-/// let params = JournalParams::new(421_614, Address([1; 20]), Address([2; 20]));
+/// let params = JournalParams::new(421_614, Address([1; 20]));
 /// let today = RightKey::derive(&[7; 32], params, Epoch(170));
 /// let again = RightKey::derive(&[7; 32], params, Epoch(170));
 /// assert_eq!(today.public_key(), again.public_key());
@@ -158,8 +155,9 @@ impl RightKey {
         })
     }
 
-    /// A fresh random key from the operating system's generator: a device's
-    /// key for wallet rights.
+    /// A fresh random key from the operating system's generator. A right can
+    /// be proved for any key, but other devices of the subscription cannot
+    /// derive this one.
     #[must_use]
     pub fn generate() -> Self {
         first_scalar(|_| {
@@ -277,7 +275,7 @@ mod tests {
     use crate::id::Address;
 
     fn params(chain: u64) -> JournalParams {
-        JournalParams::new(chain, Address([1; 20]), Address([2; 20]))
+        JournalParams::new(chain, Address([1; 20]))
     }
 
     #[test]

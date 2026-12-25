@@ -27,8 +27,8 @@
 //! What a session is made of, should you need the wire formats directly:
 //!
 //! 1. Admission: the day's [`journal::Right`] of one of the subscriber's
-//!    slots — an anonymous proof, or the Orbit owner's grant — and its
-//!    [`journal::RightKey`]'s signature over the Control Plane's challenge.
+//!    slots, an anonymous proof, and its [`journal::RightKey`]'s signature
+//!    over the Control Plane's challenge.
 //! 2. Ask for a session, sending the public half of a fresh
 //!    [`SessionKeypair`].
 //! 3. Open the node's [`SealedCredentials`] with [`SessionKeypair::open`],

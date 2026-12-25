@@ -8,13 +8,12 @@ use std::collections::{HashMap, HashSet};
 use k256::ecdsa::SigningKey;
 
 use super::{CHAIN_ID, CP};
-use crate::chain::Network;
 use crate::chain::testing::JOURNAL_SETTLEMENT;
 use crate::eth;
 use crate::id::{Address, Epoch, StarId, UnixTime};
 use crate::journal::{
     Ack, BLOCK_SECONDS, BLOCKS, JournalParams, Ping, PublicKey, RightId, SignedPing, TagKey, Tags,
-    WalletRight, open_digest, wallet_key_digest,
+    open_digest,
 };
 
 /// How far a ping's time may be from the Control Plane's clock.
@@ -69,8 +68,6 @@ pub(in crate::client) struct MockLedger {
     signers: HashMap<StarId, SigningKey>,
     /// When each window starts.
     window_start: fn(Epoch) -> i64,
-    /// Orbit owners, whose signatures grant wallet slots.
-    pub(in crate::client) owners: HashMap<u64, Address>,
     rights: HashMap<[u8; 32], Held>,
     tag_keys: HashMap<[u8; 32], TagKey>,
     runs: HashMap<([u8; 32], StarId), Run>,
@@ -92,18 +89,13 @@ pub(in crate::client) struct MockLedger {
 impl MockLedger {
     pub(in crate::client) fn new(window_start: fn(Epoch) -> i64) -> Self {
         Self {
-            params: JournalParams::new(
-                CHAIN_ID,
-                JOURNAL_SETTLEMENT,
-                Network::ARBITRUM_SEPOLIA.directory,
-            ),
+            params: JournalParams::new(CHAIN_ID, JOURNAL_SETTLEMENT),
             me: CP,
             signers: [CP.0, 9, 10]
                 .into_iter()
                 .map(|id| (StarId(id), eth::random_key()))
                 .collect(),
             window_start,
-            owners: HashMap::new(),
             rights: HashMap::new(),
             tag_keys: HashMap::new(),
             runs: HashMap::new(),
@@ -124,7 +116,6 @@ impl MockLedger {
             ..Self::new(self.window_start)
         };
         other.signers.clone_from(&self.signers);
-        other.owners.clone_from(&self.owners);
         other
     }
 
@@ -156,7 +147,7 @@ impl MockLedger {
         if access.challenge != issued {
             return Err("not this stream's challenge");
         }
-        let (id, held) = self.decode_right(&access.right)?;
+        let (id, held) = Self::decode_right(&access.right)?;
         let digest = open_digest(self.params, &issued, self.me, session_key);
         let signature: [u8; 64] = access
             .signature
@@ -208,7 +199,7 @@ impl MockLedger {
         }
         let signed = decode_ping(&r.ping).ok_or("ping: not a ping record")?;
         if !r.right.is_empty() {
-            let (id, held) = self.decode_right(&r.right)?;
+            let (id, held) = Self::decode_right(&r.right)?;
             if id != signed.ping.id.0 || held.key != signed.key {
                 return Err("right: not the ping's right");
             }
@@ -298,46 +289,19 @@ impl MockLedger {
         Ok(Some(ack))
     }
 
-    /// A right's id and what it holds of it: an anonymous right, whose proof
-    /// this mock takes on trust, or a wallet right, whose grant it checks
-    /// against the Orbit's owner.
-    fn decode_right(&self, b: &[u8]) -> Result<([u8; 32], Held), &'static str> {
-        let word = |at: usize| <[u8; 32]>::try_from(&b[at..at + 32]).unwrap_or_default();
-        let u64_at = |at: usize| u64::from_be_bytes(b[at..at + 8].try_into().unwrap_or_default());
-        match (b.first(), b.len()) {
-            // kind, window, nullifier, root, x, y, tagCommit, eight points.
-            (Some(9), 425) => {
-                let key = PublicKey::from_coordinates(word(73), word(105)).ok_or("key")?;
-                let held = Held {
-                    key,
-                    tag_commit: word(137),
-                };
-                Ok((word(9), held))
-            }
-            // kind, window, token, slot, x, y, tagCommit, notAfter, signature.
-            (Some(10), 190) => {
-                let window = Epoch(u64_at(1));
-                let token = u64_at(9);
-                let slot = u32::from_be_bytes(b[17..21].try_into().unwrap_or_default());
-                let key = PublicKey::from_coordinates(word(21), word(53)).ok_or("key")?;
-                let tag_commit = word(85);
-                let not_after = Epoch(u64_at(117));
-                let signature: [u8; 65] = b[125..190].try_into().unwrap_or([0; 65]);
-                if window > not_after {
-                    return Err("the grant has ended");
-                }
-                let digest =
-                    wallet_key_digest(self.params, token, slot, &key, &tag_commit, not_after);
-                let owner = self.owners.get(&token).ok_or("no such Orbit")?;
-                if eth::recover(&digest, &signature) != Ok(*owner) {
-                    return Err("not granted by the Orbit's owner");
-                }
-                let right =
-                    WalletRight::new(window, token, slot, key, tag_commit, not_after, signature);
-                Ok((right.id(self.params).0, Held { key, tag_commit }))
-            }
-            _ => Err("not a right"),
+    /// A right's id and what it holds of it. This mock takes the proof on
+    /// trust.
+    fn decode_right(b: &[u8]) -> Result<([u8; 32], Held), &'static str> {
+        // kind, window, nullifier, root, x, y, tagCommit, eight points.
+        if b.first() != Some(&9) || b.len() != 425 {
+            return Err("not a right");
         }
+        let word = |at: usize| <[u8; 32]>::try_from(&b[at..at + 32]).unwrap_or_default();
+        let held = Held {
+            key: PublicKey::from_coordinates(word(73), word(105)).ok_or("key")?,
+            tag_commit: word(137),
+        };
+        Ok((word(9), held))
     }
 }
 

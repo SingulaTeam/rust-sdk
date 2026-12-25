@@ -1,19 +1,19 @@
 //! The whole client, [`Singula::connect`], against the Control Plane in
 //! `testing`.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use alloy_primitives::{FixedBytes, U256};
 use alloy_sol_types::SolEvent as _;
 
+use super::super::slots::Slot;
 use super::super::store::MemoryStore;
 use super::super::testing::{
     self, CP, ManualTime, MockCp, NODE, NODE_ADDRESS, addr, alloy, window, window_start,
 };
 use super::super::wallet::{LocalWallet, Wallet as _};
-use super::super::{
-    Access, ClientError, ConnectOptions, Connection, EndReason, Event, Singula, Timing,
-};
+use super::super::{ClientError, ConnectOptions, Connection, EndReason, Event, Singula, Timing};
 use super::{member, setup_rpc};
 use crate::chain::contracts::{
     IDirectSettlement, IJournalSettlement, IRightVerifiers, IServiceClock, ISingulaRightVerifier,
@@ -33,7 +33,7 @@ const VERIFIER: Address = Address([0xd5; 20]);
 
 /// The test wallet's Orbit.
 const ORBIT: u64 = 7;
-/// Its slots: the first ones have identities, the rest take grants.
+/// Its slots, of which the first ones have identities.
 const ORBIT_SLOTS: u8 = 3;
 /// Its term, in service time, which runs as calendar time here.
 const TERM: Term = Term {
@@ -51,11 +51,6 @@ async fn singula(
 ) -> (MockCp, Singula<MockRpc, MemoryStore>, ManualTime) {
     let (cp_state, cp, mut rpc) = setup_rpc(wallet.address()).await;
     answer_settlement(&mut rpc, wallet.address(), anon);
-    cp_state
-        .state()
-        .ledger
-        .owners
-        .insert(ORBIT, wallet.address());
     let chain = Chain::connect(rpc, Network::ARBITRUM_SEPOLIA)
         .await
         .expect("connects");
@@ -343,51 +338,6 @@ async fn crosses_midnight_with_the_last_block_then_the_new_right() {
             "no ping of the old window past its gap"
         );
     }
-    conn.close().await;
-}
-
-#[tokio::test]
-async fn a_wallets_own_slots_open_on_grants_it_signs_once() {
-    let wallet = LocalWallet::random();
-    let start = at(window(), 1_000);
-    let (cp_state, singula, _) = singula(&wallet, 1, start).await;
-    let options = || {
-        ConnectOptions::new()
-            .control_plane(CP)
-            .access(Access::Wallet)
-            .timing(quick())
-    };
-    let conn = singula
-        .connect(&wallet, options())
-        .await
-        .expect("connects on a grant");
-    let id = conn.id().to_string();
-    until_pinged(&cp_state, |p| p.session_uuid == id).await;
-
-    // The grant is kept for the Orbit's term, its tag key the slot's own.
-    let records = super::super::records::Records(&singula.inner.store);
-    let mut kept = 0;
-    for slot in 1..u32::from(ORBIT_SLOTS) {
-        if let Some(g) = records
-            .wallet_grant(testing::CHAIN_ID, wallet.address(), ORBIT, slot)
-            .await
-            .expect("reads")
-        {
-            assert!(g.not_after.0 > window() + 365, "to the end of the term");
-            kept += 1;
-        }
-    }
-    assert_eq!(kept, 1);
-
-    // The slots without identities carry a session each; a third has none.
-    let second = singula
-        .connect(&wallet, options())
-        .await
-        .expect("connects on the other slot");
-    let third = singula.connect(&wallet, options()).await;
-    assert!(matches!(third, Err(ClientError::NoFreeSlot)), "{third:?}");
-    assert_eq!(cp_state.state().ledger.opened, 2);
-    second.close().await;
     conn.close().await;
 }
 
@@ -712,21 +662,24 @@ async fn a_slot_is_free_again_when_its_opening_is_dropped() {
 }
 
 #[tokio::test]
-async fn an_orbit_whose_slots_all_have_identities_has_no_wallet_slots() {
+async fn one_wallets_slots_are_apart_from_anothers() {
     let wallet = LocalWallet::random();
-    let (_, singula, _) = singula(&wallet, ORBIT_SLOTS, at(window(), 1_000)).await;
-    let result = singula
-        .connect(
-            &wallet,
-            ConnectOptions::new()
-                .control_plane(CP)
-                .access(Access::Wallet),
-        )
-        .await;
-    assert!(
-        matches!(result, Err(ClientError::NoWalletSlot)),
-        "{result:?}"
-    );
+    let (_, singula, _) = singula(&wallet, 1, at(window(), 1_000)).await;
+    let slot = |owner| Slot {
+        number: 0,
+        identity: std::sync::Arc::new(member()),
+        owner,
+    };
+    let today = Epoch(window());
+    let take = |owner| singula.take_slot(&[slot(owner)], today, &HashSet::new());
+    let first = take(wallet.address()).expect("free");
+    assert!(matches!(
+        take(wallet.address()),
+        Err(ClientError::NoFreeSlot)
+    ));
+    take(Address([9; 20])).expect("the other wallet's first slot is free");
+    drop(first);
+    take(wallet.address()).expect("free again");
 }
 
 /// Every long-running call can be spawned on a multi-threaded runtime, as an

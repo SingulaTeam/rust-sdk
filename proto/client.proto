@@ -158,9 +158,7 @@ message LedgerAccess {
   // The right, as a record: u8 9 ‖ u64 window ‖ nullifier ‖ root ‖ x ‖ y ‖
   // tagCommit ‖ proof 8×32 — a SingulaRight(32) proof that a live subscriber leaf
   // delegated the day to the P-256 key (x, y) and the tag key behind
-  // tagCommit — or u8 10 ‖ u64 window ‖ u64 tokenId ‖ u32 slot ‖ x ‖ y ‖
-  // tagCommit ‖ u64 notAfter ‖ sig 65, the Orbit owner's EIP-712 grant of a
-  // slot without a commitment: the very inputs DirectSettlement takes.
+  // tagCommit: the very inputs DirectSettlement takes.
   bytes right = 1;
   // The challenge from LedgerChallenge on this stream; single use, short-lived.
   bytes challenge = 2;
@@ -659,13 +657,13 @@ message LedgerChallenge {
 // `ping` is u8 11 ‖ u64 window ‖ the 245 bytes DirectSettlement takes
 // (id ‖ node ‖ cp ‖ tags 36 ‖ timeHash ‖ key index 0 ‖ x ‖ y ‖ r ‖ s): the
 // tags of every 5-minute block of the session so far, its own block's
-// included, and keccak256(k_r ‖ u64 time). Pings go every third of the
-// network's blockGap (20 seconds at its default), only to the session's own
-// CP, the one it was opened at. `time` is the ping's time, which the CP checks
+// included, and keccak256(k_r ‖ u64 time). Pings go every 20 seconds, only to
+// the session's own CP, the one it was opened at. `time` is the ping's time, which the CP checks
 // against its clock and the time hash; `tag_key` is the right's tag key k_r,
-// which the CP checks against the right's commitment and keeps. The CP
-// acknowledges a block once it held the session's pings over the whole of it.
-// Every block pinged over is paid, whether or not traffic flowed.
+// which the CP checks against the right's commitment and keeps. Once a block
+// is over, the CP acknowledges it if a ping came in it, whether or not traffic
+// flowed. A block of a right in use on two nodes goes to the one it was used
+// on first.
 //
 // The client signs no session, so it names the session beside the ping:
 // `session_uuid` ties the receipts to the session on its node.
@@ -673,8 +671,8 @@ message LedgerChallenge {
 // `right` carries a new window's right into a running session: the first
 // ping of a window goes with that window's right, and the tunnel stays up
 // across midnight. The ping's signature by the right's key is what proves the
-// client holds it, so no challenge is needed. A ping just after midnight
-// still completes the old window's last block.
+// client holds it, so no challenge is needed. A ping under the old window's
+// right just after midnight is answered with its last block.
 message LedgerPing {
   string request_id = 1;
   // Formerly `bytes_up` and `bytes_down`, the session's traffic. A session is
@@ -689,7 +687,7 @@ message LedgerPing {
 }
 
 // LedgerAck answers a LedgerPing. `ack` is the session's CP's acknowledgement
-// of the blocks the ping completed — its signer's promise to publish them in
+// of the session's blocks so far — its signer's promise to publish them in
 // time — as a record (u8 12); the same receipt goes to the session's node.
 // A client checks it against the CP's signer on chain, and moves to another CP when its CP
 // stops acknowledging: the node closes a session whose receipts stop coming.
@@ -700,7 +698,7 @@ message LedgerAck {
   bytes ping_hash = 2;  // SHA-256 of what the client signed
   string error = 5;
   bytes ack = 7;        // empty when this CP does not acknowledge the ping; error says why, if
-                        // anything is wrong (no error when the ping completed no block)
+                        // anything is wrong (no error when there is no block to add)
 }
 
 // LedgerSessionStatusRequest: a client whose tunnel dropped asks why.
@@ -716,8 +714,7 @@ message LedgerSessionStatusRequest {
 // reason, when closed: "no_pings" or "right_ended" (closed by a CP);
 // "node_not_growing" (the node's watchdog), "shared_credentials" (the node
 // saw its credentials used from more places than the network allows),
-// "traffic_limit" (the session kept over the network's sustained rate for
-// longer than it allows), "expired" or "terminated" (closed by the node).
+// "expired" or "terminated" (closed by the node).
 // Empty with state UNKNOWN when this CP never held it.
 message LedgerSessionStatus {
   string request_id = 1;

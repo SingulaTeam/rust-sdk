@@ -18,7 +18,7 @@ use crate::chain::contracts::{
 use crate::chain::testing::{JOURNAL_SETTLEMENT, MockRpc};
 use crate::chain::{Chain, Network, Payment, TokenId, TxHash, fee_ceiling};
 use crate::id::{Address, Epoch};
-use crate::journal::{AnonRight, JournalParams, Nullifier, Right, RightKey, TagKey};
+use crate::journal::{JournalParams, Nullifier, Right, RightKey, TagKey};
 use crate::zk::Identity;
 
 /// The gas fee `GasStation` quotes in these tests, whatever the operation.
@@ -272,19 +272,15 @@ fn answer_the_control_planes(rpc: &mut MockRpc, cp: &MockCp) {
 
 /// The journal's parameters on the test chain.
 fn params() -> JournalParams {
-    JournalParams::new(
-        testing::CHAIN_ID,
-        crate::chain::testing::JOURNAL_SETTLEMENT,
-        Network::ARBITRUM_SEPOLIA.directory,
-    )
+    JournalParams::new(testing::CHAIN_ID, crate::chain::testing::JOURNAL_SETTLEMENT)
 }
 
-/// An anonymous right for window `w`, with its keys. The test Control
+/// A right for window `w`, with its keys. The test Control
 /// Plane checks the keys' signatures and tags, not the proof.
 fn right_for(nullifier: u8, w: u64) -> (Right, Arc<RightKey>, TagKey) {
     let key = RightKey::derive(&[nullifier; 32], params(), Epoch(w));
     let tag_key = TagKey::for_window(&[nullifier; 32], params(), Epoch(w));
-    let right = AnonRight::new(
+    let right = Right::new(
         Epoch(w),
         Nullifier([nullifier; 32]),
         [0; 32],
@@ -292,10 +288,10 @@ fn right_for(nullifier: u8, w: u64) -> (Right, Arc<RightKey>, TagKey) {
         tag_key.commit(),
         [[0; 32]; 8],
     );
-    (right.into(), Arc::new(key), tag_key)
+    (right, Arc::new(key), tag_key)
 }
 
-/// An anonymous right of today, with its keys.
+/// A right of today, with its keys.
 fn right(nullifier: u8) -> (Right, Arc<RightKey>, TagKey) {
     right_for(nullifier, window())
 }
@@ -609,8 +605,8 @@ mod session {
         time: i64,
     ) -> PingRequest {
         let ping = Ping::new(
-            right.window(),
-            right.id(params()),
+            right.window,
+            right.id(),
             NODE,
             cp,
             tag_key.tags(blocks).expect("in the window"),

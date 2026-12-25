@@ -31,7 +31,7 @@ The crate is not on crates.io yet. Take it from this repository, pinned to a tag
 
 ```toml
 [dependencies]
-singula = { git = "https://github.com/SingulaTeam/rust-sdk", tag = "v0.5.1", features = ["client", "http"] }
+singula = { git = "https://github.com/SingulaTeam/rust-sdk", tag = "v0.6.0", features = ["client", "http"] }
 ```
 
 Build the API documentation locally with `cargo doc --open --all-features`.
@@ -40,7 +40,6 @@ Build the API documentation locally with `cargo doc --open --all-features`.
 
 - **Anonymous access.** Each day, each slot of a subscription proves, in zero knowledge, that it holds a leaf of the subscriber tree whose term covers the day, and delegates the day to a key bound into the proof. The client builds the tree itself from the chain, keeps it, and grows it only by the leaves added since. The Control Plane learns that *a* paid slot connected today and nothing more. The circuit and its proving key are bundled: proving needs no files and no network. A network that moves to a new key names it on chain, and the client downloads it once and checks it against the hash.
 - **Sessions that keep themselves.** `connect` opens a session and returns a `Connection` whose background task pings every third of the network's block gap. A ping carries the tags of the session's five-minute blocks so far; the Control Plane that opened the session acknowledges each block it saw whole, signed by its signer as registered on chain. Every block pinged over is paid, whether traffic flowed or not. If acknowledgements stop, the connection ends with `EndReason::Unacknowledged` before the node would close the session, and `ConnectOptions::avoid` reconnects elsewhere. A Control Plane not admitting new sessions passes `connect` on to the next. Sessions run on past midnight on the next day's right, and a session the network closes ends with the reason.
-- **Wallet rights, where privacy is not wanted.** Slots an Orbit activated without identities take rights the owner's wallet grants instead (`Access::Wallet`): one signature per slot for a key on the device, good to the end of the Orbit's term, then no proofs. Such a right is public. It names the Orbit and slot, and what is settled on chain shows which nodes and Control Planes the Orbit used and for how long. Use it for an operator's own devices or a service account, and anonymous access everywhere else.
 - **Wallet operations without gas.** Buy (`mint`), activate — which joins the anonymity set in the same transaction — and register, relayed by a Control Plane. The wallet signs EIP-712 intents; the Control Plane cannot change them.
 - **Governance without gas.** Open a proposal, vote on it or reply in its discussion (`governance`), as a subscriber or as a Star's owner. The wallet signs the action; a Control Plane relays it and `GasStation` pays.
 - **Everything checked against the chain.** Which Control Planes exist and with which keys, who signs an acknowledgement, who runs a node, the tree a right is proved against: all read through the one pinned `SingulaProtocol` address, never taken from the party being checked.
@@ -64,7 +63,7 @@ Build the API documentation locally with `cargo doc --open --all-features`.
 |----------------|--------------------------------------------------------|----------------------------------|
 | `Rpc`          | Reaching an Ethereum node                              | `HttpRpc`                        |
 | `Wallet`       | Signing as the subscriber                              | `LocalWallet` (key in memory)    |
-| `Store`        | Keeping identities, sign-ins, grants and the tree      | `FileStore`, `MemoryStore`       |
+| `Store`        | Keeping identities, sign-ins and the tree              | `FileStore`, `MemoryStore`       |
 | `TimeSource`   | The time, if the device's clock cannot be trusted      | `SystemTime`                     |
 
 `Store` values are marked secret or not; put secret ones where your platform keeps secrets.

@@ -20,7 +20,7 @@
 //!
 //! ```text
 //! Identity ──► Term::leaf ─────────────────┐
-//! registry leaves ──► Group ──► root ──────┼─► Prover::prove(Claim) ──► AnonRight
+//! registry leaves ──► Group ──► root ──────┼─► Prover::prove(Claim) ──► Right
 //! window, windowEnd, RightKey, TagKey ─────┘
 //! ```
 //!

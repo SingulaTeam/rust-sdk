@@ -63,7 +63,7 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 pub use account::{Health, NetworkInfo, SubscriptionInfo};
 pub use auth::{SIGN_IN_LIFETIME, WalletAuth, WalletAuthError};
-pub use connect::{Access, ConnectOptions, Singula};
+pub use connect::{ConnectOptions, Singula};
 pub use connection::{Connection, EndReason, Event, Timing};
 pub use governance::{GovernanceAction, Participant, Vote};
 pub use journal::PingRequest;
@@ -375,11 +375,6 @@ pub enum ClientError {
     /// day, because the Orbit ends during it.
     #[error("this identity is not in the anonymity set for the day")]
     NotRegistered,
-    /// None of the wallet's Orbits has a slot that takes wallet rights
-    /// today: every slot has a commitment and is anonymous, or no Orbit
-    /// lasts the day.
-    #[error("no slot of this wallet's Orbits takes wallet rights today")]
-    NoWalletSlot,
     /// Every slot of the subscription carries one of this client's
     /// sessions: a slot holds one session at a time, so a route of several
     /// hops needs as many slots.
