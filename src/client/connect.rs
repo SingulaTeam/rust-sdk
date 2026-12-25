@@ -107,6 +107,7 @@ pub struct ConnectOptions {
     cover: Option<String>,
     exit_leg: bool,
     timing: Timing,
+    pings_paused: bool,
 }
 
 impl ConnectOptions {
@@ -158,6 +159,15 @@ impl ConnectOptions {
     /// Ping on another schedule than the default.
     pub fn timing(mut self, timing: Timing) -> Self {
         self.timing = timing;
+        self
+    }
+
+    /// Send no ping until [`Connection::resume_pings`]: for an application
+    /// that brings the tunnel up first, so that every ping travels through
+    /// it. The network closes a session whose first ping does not come within
+    /// a minute of its opening.
+    pub fn pings_paused(mut self) -> Self {
+        self.pings_paused = true;
         self
     }
 
@@ -539,7 +549,14 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
                 settlement,
             };
             match self.open_on_a_slot(&attempt, &slots).await {
-                Ok(opened) => return Ok(pinger::start(self.clone(), opened, options.timing)),
+                Ok(opened) => {
+                    return Ok(pinger::start(
+                        self.clone(),
+                        opened,
+                        options.timing,
+                        options.pings_paused,
+                    ));
+                }
                 Err(ClientError::NotAdmitting) => not_admitting = true,
                 Err(e) => return Err(e),
             }

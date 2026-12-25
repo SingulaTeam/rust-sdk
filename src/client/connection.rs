@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::session::Session;
@@ -113,6 +113,8 @@ pub struct Connection {
     /// Stops the background task, which then tells the Control Plane for at
     /// most as long as sent.
     stop: Option<oneshot::Sender<Duration>>,
+    /// Whether the pings are paused.
+    pause: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
     /// Tells a new session that waits for a slot this one's is about to be
     /// free.
@@ -121,12 +123,13 @@ pub struct Connection {
 
 impl Connection {
     /// A connection over a background `task` that sends `events` and stops
-    /// when `stop` fires.
+    /// when `stop` fires; it pings while `pause` says no.
     pub(super) fn new(
         parts: Parts,
         tunnel: TunnelSettings,
         events: mpsc::Receiver<Event>,
         stop: oneshot::Sender<Duration>,
+        pause: watch::Sender<bool>,
         task: JoinHandle<()>,
         closing: Closing,
     ) -> Self {
@@ -137,6 +140,7 @@ impl Connection {
             tunnel,
             events,
             stop: Some(stop),
+            pause,
             task: Some(task),
             closing,
         }
@@ -170,6 +174,25 @@ impl Connection {
     /// event has been read.
     pub async fn next_event(&mut self) -> Option<Event> {
         self.events.recv().await
+    }
+
+    /// Stops the pings until [`resume_pings`](Self::resume_pings), and drops
+    /// the one under way.
+    ///
+    /// Pings travel as the application's other traffic does. One that sends
+    /// everything through the session's tunnel pauses them whenever that
+    /// tunnel is down, before the network takes another way, so that no ping
+    /// leaves this device directly. The network closes a session a minute
+    /// after its last ping, so a longer pause ends it.
+    pub fn pause_pings(&self) {
+        self.pause.send_replace(true);
+    }
+
+    /// Pings again, at once: after [`pause_pings`](Self::pause_pings), or
+    /// for the first time on a connection opened with
+    /// [`ConnectOptions::pings_paused`](super::ConnectOptions::pings_paused).
+    pub fn resume_pings(&self) {
+        self.pause.send_replace(false);
     }
 
     /// Ends the session: its Control Plane is told, its node stops serving

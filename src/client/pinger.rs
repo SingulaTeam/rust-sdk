@@ -12,6 +12,10 @@
 //! before the node would close the session for want of receipts, and the
 //! application reconnects through another.
 //!
+//! An application may pause the pings, while the tunnel they travel through
+//! is down: nothing is sent then, and a ping under way is dropped. The
+//! network's minute runs on meanwhile.
+//!
 //! However a connection ends, unless the network closed the session itself,
 //! the Control Plane is told, so the slot is free for the next session at
 //! once rather than a minute later.
@@ -25,7 +29,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::connect::Singula;
 use super::connection::{
@@ -104,16 +108,21 @@ struct Pinger<R, S> {
     /// Pings in a row the session's Control Plane did not take.
     failed: u32,
     timing: Timing,
+    /// Whether the application has paused the pings.
+    paused: watch::Receiver<bool>,
     events: mpsc::Sender<Event>,
 }
 
-/// Starts keeping `opened` and returns its connection.
+/// Starts keeping `opened`, its pings `paused` until the application resumes
+/// them, and returns its connection.
 pub(super) fn start<R: Rpc + 'static, S: Store + 'static>(
     singula: Singula<R, S>,
     opened: OnRight,
     timing: Timing,
+    paused: bool,
 ) -> Connection {
     let (events, receiver) = mpsc::channel(EVENT_BUFFER);
+    let (pause, paused) = watch::channel(paused);
     let (stop, stopped) = oneshot::channel();
     let OnRight {
         session,
@@ -145,10 +154,11 @@ pub(super) fn start<R: Rpc + 'static, S: Store + 'static>(
         tag_key_to_send: true,
         failed: 0,
         timing,
+        paused,
         events,
     };
     let task = tokio::spawn(pinger.run(stopped));
-    Connection::new(parts, tunnel, receiver, stop, task, closing)
+    Connection::new(parts, tunnel, receiver, stop, pause, task, closing)
 }
 
 impl<R: Rpc + 'static, S: Store + 'static> Pinger<R, S> {
@@ -169,8 +179,23 @@ impl<R: Rpc + 'static, S: Store + 'static> Pinger<R, S> {
         }
     }
 
-    /// Keeps the session until something other than the application ends it.
+    /// Keeps the session until something other than the application ends it,
+    /// sending nothing while the pings are paused.
     async fn keep(&mut self) -> EndReason {
+        loop {
+            until(self.paused.clone(), false).await;
+            tokio::select! {
+                // A pause drops the ping under way: sent again later, it
+                // could go another way than the application meant.
+                biased;
+                () = until(self.paused.clone(), true) => self.failed = 0,
+                reason = self.rounds() => return reason,
+            }
+        }
+    }
+
+    /// Pings round after round, until something ends the session.
+    async fn rounds(&mut self) -> EndReason {
         loop {
             if let Some(reason) = self.tick().await {
                 return reason;
@@ -194,6 +219,9 @@ impl<R: Rpc + 'static, S: Store + 'static> Pinger<R, S> {
     /// One round: ping, carry the session into a new window if one began,
     /// and learn whether the network has closed it.
     async fn tick(&mut self) -> Option<EndReason> {
+        // As of the round's start: a machine that slept through its ping
+        // gets another before it gives up.
+        let now = self.singula.now();
         // In a new window, this is the old one's last ping.
         let mut pinged = self.ping().await;
         if let Some(today) = self.new_window() {
@@ -217,7 +245,7 @@ impl<R: Rpc + 'static, S: Store + 'static> Pinger<R, S> {
                 _ => {}
             }
         }
-        let waited = self.singula.now().0.saturating_sub(self.acknowledged_at.0);
+        let waited = now.0.saturating_sub(self.acknowledged_at.0);
         (u64::try_from(waited).unwrap_or(0) >= PATIENCE.as_secs()).then(|| self.unacknowledged())
     }
 
@@ -395,5 +423,13 @@ impl<R: Rpc + 'static, S: Store + 'static> Pinger<R, S> {
     /// buffer drops the event rather than stalling the session.
     fn emit(&self, event: Event) {
         let _ = self.events.try_send(event);
+    }
+}
+
+/// Waits until the pings are paused, or not, as `want` says. With the
+/// connection gone it waits for good: the task is about to be stopped.
+async fn until(mut paused: watch::Receiver<bool>, want: bool) {
+    if paused.wait_for(|paused| *paused == want).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }

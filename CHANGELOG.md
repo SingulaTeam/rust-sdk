@@ -26,6 +26,9 @@ Needs Control Planes that speak this version of the protocol.
 - `Connection::close_within`: ends a session telling its Control Plane for a
   limited time, or not at all, for a session opened through a tunnel that is
   going or gone.
+- `ConnectOptions::pings_paused`, `Connection::pause_pings` and
+  `Connection::resume_pings`: for an application that sends every ping through
+  the session's tunnel, and none while it is down.
 - `ClientError::RightInUse`: a right has a live session on another device.
   `connect` tries the subscription's other slots first.
   `ClientError::RateLimited`: too many sessions opened in a row.
@@ -38,7 +41,8 @@ Needs Control Planes that speak this version of the protocol.
   ends as `Unacknowledged` after 6 minutes without an acknowledgement, or when
   its Control Plane knows of the session no more.
 - One ping takes at most 10 seconds, and one that failed is followed by the
-  next in 5. The first goes as soon as the session opens.
+  next in 5. The first goes as soon as the session opens, unless the
+  application pauses the pings.
 - Past midnight a session keeps pinging on the old right while the new one is
   proved.
 - `Connection::close` returns a future that need not be awaited for the session

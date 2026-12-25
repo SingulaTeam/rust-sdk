@@ -734,6 +734,48 @@ async fn a_session_can_end_without_a_word() {
 }
 
 #[tokio::test]
+async fn sends_no_ping_while_they_are_paused() {
+    let wallet = LocalWallet::random();
+    let (cp_state, singula, time) = singula(&wallet, 1, at(window(), 1_000)).await;
+    let options = ConnectOptions::new()
+        .control_plane(CP)
+        .timing(quick())
+        .pings_paused();
+    let conn = singula.connect(&wallet, options).await.expect("connects");
+    let id = conn.id().to_string();
+    let pings = || cp_state.state().ledger.pings.len();
+    let a_while = || tokio::time::sleep(Duration::from_millis(500));
+
+    a_while().await;
+    assert_eq!(pings(), 0, "none before the first resume");
+    conn.resume_pings();
+    until_pinged(&cp_state, |p| p.session_uuid == id).await;
+
+    conn.pause_pings();
+    // One already at the Control Plane may still be counted.
+    a_while().await;
+    let before = pings();
+    // A new second, or a ping would be refused as a repeat and not counted.
+    time.set(UnixTime(at(window(), 1_010)));
+    a_while().await;
+    assert_eq!(pings(), before, "none while paused");
+    conn.resume_pings();
+    let more = async {
+        while pings() == before {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), more)
+        .await
+        .expect("pings again");
+
+    // A paused session still ends as any other.
+    conn.pause_pings();
+    conn.close().await;
+    assert!(ended(&cp_state, &id), "{:?}", status(&cp_state, &id));
+}
+
+#[tokio::test]
 async fn ends_when_its_control_plane_knows_the_session_no_more() {
     let wallet = LocalWallet::random();
     let (cp_state, singula, _) = singula(&wallet, 1, at(window(), 1_000)).await;
