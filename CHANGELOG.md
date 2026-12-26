@@ -6,7 +6,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-25
+## [0.6.0] - 2026-12-26
 
 Every session runs on a right proved anonymously. Rights an Orbit's owner
 granted to a device key are gone from the protocol, and from here with them:
