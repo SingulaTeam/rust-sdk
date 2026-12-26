@@ -713,18 +713,17 @@ async fn a_session_can_end_without_a_word() {
     );
 
     // Nor is it told of one the client gave up on, if the application lets go
-    // of it so at once.
+    // of it so as soon as it hears.
     cp_state.state().ledger.free_all();
     let mut conn = singula.connect(&wallet, options()).await.expect("connects");
     let id = conn.id().to_string();
-    cp_state.state().ledger.deaf = true;
     time.set(UnixTime(at(window(), 1_360)));
     assert_eq!(
         end_of(&mut conn).await,
         EndReason::Unacknowledged { control_plane: CP }
     );
+    tokio::time::sleep(Duration::from_millis(50)).await; // a busy application
     conn.close_within(Duration::ZERO).await;
-    cp_state.state().ledger.deaf = false;
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert_eq!(
         status(&cp_state, &id).0,

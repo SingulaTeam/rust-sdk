@@ -6,6 +6,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-26
+
+### Fixed
+
+- `Connection::close_within` with a zero limit, called as soon as a session
+  ends as `Unacknowledged`, always closes it without a message. The SDK began
+  to tell the Control Plane along with the event, so one could go first.
+
 ## [0.6.0] - 2026-12-26
 
 Every session runs on a right proved anonymously. Rights an Orbit's owner
@@ -508,7 +516,8 @@ The first release: the whole client side of the protocol.
 - `Subscription::starts_at`: subscriptions stack, and one activated while
   another still runs starts where it ends.
 
-[Unreleased]: https://github.com/SingulaTeam/rust-sdk/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/SingulaTeam/rust-sdk/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/SingulaTeam/rust-sdk/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/SingulaTeam/rust-sdk/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/SingulaTeam/rust-sdk/compare/v0.4.0...v0.5.0

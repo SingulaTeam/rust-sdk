@@ -212,6 +212,10 @@ impl Connection {
     /// [`close`](Self::close), giving up on telling the Control Plane after
     /// `limit`; with a zero `limit`, without telling it at all.
     ///
+    /// A session that ended as [`EndReason::Unacknowledged`] is ended at its
+    /// Control Plane by itself, a quarter of a second after the event. Close
+    /// it as soon as the event comes for `limit` to hold from the start.
+    ///
     /// For a session opened through a tunnel that is about to go, or has
     /// gone: a message after that would reach its Control Plane from this
     /// device's own address. An application that chains nodes so that the

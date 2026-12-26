@@ -308,7 +308,6 @@ impl MockCp {
                     reason,
                 })]
             }
-            In::LedgerSessionEnd(_) if self.state().ledger.deaf => Vec::new(),
             In::LedgerSessionEnd(r) => {
                 let error = self.state().ledger.end(&r.session_uuid, &r.signature);
                 vec![Out::LedgerSessionEndResult(wire::LedgerSessionEndResult {
