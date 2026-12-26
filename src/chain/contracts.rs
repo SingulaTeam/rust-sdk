@@ -67,6 +67,21 @@ alloy_sol_types::sol! {
         function getRealityKey(uint256 starId) external view returns (bytes32);
     }
 
+    /// Runs many calls in one; see `batch`.
+    interface IMulticall3 {
+        struct Call3 {
+            address target;
+            bool allowFailure;
+            bytes callData;
+        }
+        struct Result {
+            bool success;
+            bytes returnData;
+        }
+
+        function aggregate3(Call3[] calldata calls) external payable returns (Result[] memory returnData);
+    }
+
     /// EIP-5267, which every `OpenZeppelin` v5 `EIP712` contract implements.
     interface IEip712 {
         function eip712Domain() external view returns (

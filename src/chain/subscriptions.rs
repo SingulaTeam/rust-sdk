@@ -2,6 +2,7 @@
 
 use alloy_primitives::U256;
 
+use super::batch::Batch;
 use super::contracts::ISubscriptionNFT;
 use super::{Block, Chain, ChainError, Rpc, required, to_alloy, to_u64, unix_time};
 use crate::id::{Address, UnixTime};
@@ -59,6 +60,9 @@ pub struct Subscription {
     pub slots: u8,
 }
 
+/// How many of a wallet's Orbits are asked for along with their number.
+const FIRST_ORBITS: u64 = 8;
+
 impl<R: Rpc> Chain<R> {
     /// The subscriptions `owner` holds, read against one block.
     ///
@@ -67,78 +71,87 @@ impl<R: Rpc> Chain<R> {
     /// Returns [`ChainError`] if a read fails.
     pub async fn subscriptions(&self, owner: Address) -> Result<Vec<Subscription>, ChainError> {
         let nft = required(self.deployment.contracts.subscriptions, "SubscriptionNFT")?;
-        let block = Block::Number(self.rpc.block_number().await?);
         let owner = to_alloy(owner);
-        let count = self
-            .read(
-                nft,
-                ISubscriptionNFT::balanceOfCall { owner },
-                block,
-                "balanceOf",
-            )
-            .await?;
-        let count = to_u64(count, "balanceOf")?;
+        let by_index = |index| ISubscriptionNFT::tokenOfOwnerByIndexCall {
+            owner,
+            index: U256::from(index),
+        };
 
-        let mut out = Vec::new();
-        for index in 0..count {
-            let id = self
-                .read(
-                    nft,
-                    ISubscriptionNFT::tokenOfOwnerByIndexCall {
-                        owner,
-                        index: U256::from(index),
-                    },
-                    block,
-                    "tokenOfOwnerByIndex",
-                )
-                .await?;
-            let expires = self
-                .read(
-                    nft,
-                    ISubscriptionNFT::expiresAtCall { tokenId: id },
-                    block,
-                    "expiresAt",
-                )
-                .await?;
-            let starts = self
-                .read(
-                    nft,
-                    ISubscriptionNFT::activatedAtCall { tokenId: id },
-                    block,
-                    "activatedAt",
-                )
-                .await?;
-            let active = self
-                .read(
-                    nft,
-                    ISubscriptionNFT::isTokenActiveCall { tokenId: id },
-                    block,
-                    "isTokenActive",
-                )
-                .await?;
-            let slots = self
-                .read(
-                    nft,
-                    ISubscriptionNFT::slotsOfCall { tokenId: id },
-                    block,
-                    "slotsOf",
-                )
-                .await?;
-            out.push(Subscription {
-                token: TokenId(to_u64(id, "tokenOfOwnerByIndex")?),
-                starts_at: match to_u64(starts, "activatedAt")? {
-                    0 => None,
-                    at => Some(unix_time(at, "activatedAt")?),
-                },
-                expires_at: match to_u64(expires, "expiresAt")? {
-                    0 => None,
-                    at => Some(unix_time(at, "expiresAt")?),
-                },
-                active,
-                slots,
-            });
+        // How many there are, and the first few, asked together: one block
+        // answers for them all, and most wallets hold no more.
+        let mut batch = Batch::default();
+        let balance = batch.ask(nft, &ISubscriptionNFT::balanceOfCall { owner }, "balanceOf");
+        let first: Vec<_> = (0..FIRST_ORBITS)
+            .map(|index| batch.ask(nft, &by_index(index), "tokenOfOwnerByIndex"))
+            .collect();
+        let answers = self.read_all(batch).await?;
+        let count = to_u64(answers.take(&balance)?, "balanceOf")?;
+        let mut ids = Vec::new();
+        for (_, id) in (0..count).zip(&first) {
+            ids.push(answers.take(id)?);
         }
-        Ok(out)
+        if count > FIRST_ORBITS {
+            let mut batch = Batch::default();
+            let rest: Vec<_> = (FIRST_ORBITS..count)
+                .map(|index| batch.ask(nft, &by_index(index), "tokenOfOwnerByIndex"))
+                .collect();
+            let answers = self.read_all(batch).await?;
+            for id in &rest {
+                ids.push(answers.take(id)?);
+            }
+        }
+
+        let mut batch = Batch::default();
+        let asked: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    batch.ask(
+                        nft,
+                        &ISubscriptionNFT::expiresAtCall { tokenId: id },
+                        "expiresAt",
+                    ),
+                    batch.ask(
+                        nft,
+                        &ISubscriptionNFT::activatedAtCall { tokenId: id },
+                        "activatedAt",
+                    ),
+                    batch.ask(
+                        nft,
+                        &ISubscriptionNFT::isTokenActiveCall { tokenId: id },
+                        "isTokenActive",
+                    ),
+                    batch.ask(
+                        nft,
+                        &ISubscriptionNFT::slotsOfCall { tokenId: id },
+                        "slotsOf",
+                    ),
+                )
+            })
+            .collect();
+        if asked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let answers = self.read_all(batch).await?;
+        asked
+            .iter()
+            .map(|(id, expires, starts, active, slots)| {
+                Ok(Subscription {
+                    token: TokenId(to_u64(*id, "tokenOfOwnerByIndex")?),
+                    starts_at: match to_u64(answers.take(starts)?, "activatedAt")? {
+                        0 => None,
+                        at => Some(unix_time(at, "activatedAt")?),
+                    },
+                    expires_at: match to_u64(answers.take(expires)?, "expiresAt")? {
+                        0 => None,
+                        at => Some(unix_time(at, "expiresAt")?),
+                    },
+                    active: answers.take(active)?,
+                    slots: answers.take(slots)?,
+                })
+            })
+            .collect()
     }
 
     /// What adding `extra` slots to `token` costs now, in USDC's smallest

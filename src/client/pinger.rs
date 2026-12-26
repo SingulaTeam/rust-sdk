@@ -270,10 +270,7 @@ impl<R: Rpc + 'static, S: Store + 'static> Pinger<R, S> {
     /// old one while it is made.
     async fn roll_over(&mut self, today: Epoch) -> Result<(), ClientError> {
         let (singula, slot) = (self.singula.clone(), self.slot.clone());
-        let mut making = std::pin::pin!(async move {
-            let settlement = singula.settlement(today).await?;
-            singula.day(&settlement, &slot, today).await
-        });
+        let mut making = std::pin::pin!(async move { singula.day(&slot, today).await });
         self.day = loop {
             tokio::select! {
                 day = &mut making => break day?,

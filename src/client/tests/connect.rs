@@ -23,7 +23,7 @@ use crate::chain::contracts::{
     ISubscriberRegistryV2, ISubscriptionNFT,
 };
 use crate::chain::testing::{JOURNAL_SETTLEMENT, MockRpc};
-use crate::chain::{Chain, Network};
+use crate::chain::{Chain, Network, TokenId};
 use crate::id::{Address, Epoch, StarId, UnixTime};
 use crate::journal::{BLOCK_SECONDS, CloseReason};
 use crate::zk::{FieldElement, Group, Prover, Term};
@@ -626,6 +626,123 @@ async fn ends_when_the_network_closes_it_and_leaves_a_busy_slot() {
     next.close().await;
 }
 
+/// How many requests the chain was asked while `what` ran.
+async fn requests<T>(
+    singula: &Singula<MockRpc, MemoryStore>,
+    what: impl Future<Output = T>,
+) -> (T, usize) {
+    let before = singula.chain().rpc().requests();
+    let done = what.await;
+    (done, singula.chain().rpc().requests() - before)
+}
+
+#[tokio::test]
+async fn a_session_prepared_for_asks_the_chain_only_who_the_node_is() {
+    let wallet = LocalWallet::random();
+    let (_cp, singula, _) = singula(&wallet, 2, at(window(), 1_000)).await;
+    assert_eq!(
+        singula.prepare(&wallet, 1).await.expect("prepares"),
+        Some(2)
+    );
+    assert_eq!(singula.inner.rights.lock().await.days_made(), 1);
+
+    let options = || ConnectOptions::new().control_plane(CP).node(NODE);
+    let (conn, asked) = requests(&singula, singula.connect(&wallet, options())).await;
+    let conn = conn.expect("connects");
+    assert_eq!(asked, 1);
+    assert_eq!(
+        singula.inner.rights.lock().await.days_made(),
+        1,
+        "on the slot that was ready"
+    );
+
+    // Two at once take the other slot too; it alone is left to prove.
+    singula.prepare(&wallet, 2).await.expect("prepares");
+    assert_eq!(singula.inner.rights.lock().await.days_made(), 2);
+    conn.close().await;
+}
+
+#[tokio::test]
+async fn all_that_a_first_session_reads_takes_a_few_requests() {
+    let wallet = LocalWallet::random();
+    let (_cp, singula, _) = singula(&wallet, 1, at(window(), 1_000)).await;
+    let options = ConnectOptions::new().control_plane(CP).node(NODE);
+    let (conn, asked) = requests(&singula, singula.connect(&wallet, options)).await;
+    // The settlement 2, the window's end and key 3, the Orbits 2, what they
+    // registered 3, the tree 1, the node 1.
+    assert_eq!(asked, 12);
+    conn.expect("connects").close().await;
+}
+
+#[tokio::test]
+async fn a_right_outlives_the_process_that_proved_it() {
+    let wallet = LocalWallet::random();
+    let (_cp, first, _) = singula(&wallet, 1, at(window(), 1_000)).await;
+    first.prepare(&wallet, 1).await.expect("prepares");
+    let slot = &first
+        .usable_slots(&wallet, Epoch(window()))
+        .await
+        .expect("slots")[0];
+    let made = first.day(slot, Epoch(window())).await.expect("made");
+
+    // A proof is random: the same one is the one kept.
+    first.inner.rights.lock().await.forget_days();
+    let kept = first.day(slot, Epoch(window())).await.expect("kept");
+    assert_eq!(kept.right, made.right);
+
+    // It serves its own day only.
+    let next = first.day(slot, Epoch(window() + 1)).await.expect("made");
+    assert_eq!(next.right.window, Epoch(window() + 1));
+}
+
+#[tokio::test]
+async fn a_new_process_takes_the_slot_whose_right_was_kept() {
+    let wallet = LocalWallet::random();
+    let (_cp, singula, _) = singula(&wallet, ORBIT_SLOTS, at(window(), 1_000)).await;
+    singula.prepare(&wallet, 1).await.expect("prepares");
+    // By chance alone it would be the same slot every time once in hundreds.
+    for _ in 0..8 {
+        singula.inner.rights.lock().await.forget_days();
+        singula.inner.slots.forget_ready();
+        singula.prepare(&wallet, 1).await.expect("prepares");
+        assert_eq!(
+            singula.inner.rights.lock().await.days_made(),
+            1,
+            "proved another slot's"
+        );
+    }
+}
+
+#[tokio::test]
+async fn preparing_never_asks_the_wallet_to_sign() {
+    let wallet = LocalWallet::random();
+    let (_cp, singula, _) = singula(&wallet, 1, at(window(), 1_000)).await;
+    let stranger = LocalWallet::random();
+    let (prepared, asked) = requests(&singula, singula.prepare(&stranger, 1)).await;
+    assert_eq!(prepared.expect("nothing to do"), None);
+    assert_eq!(asked, 0);
+}
+
+#[tokio::test]
+async fn slots_are_read_again_once_the_wallet_added_some() {
+    let wallet = LocalWallet::random();
+    // An identity fewer than the Orbit has slots, as an RPC node behind the
+    // purchase would show it.
+    let (_cp, singula, time) = singula(&wallet, ORBIT_SLOTS - 1, at(window(), 1_000)).await;
+    let asked = async || requests(&singula, singula.slots(&wallet)).await.1;
+    assert!(asked().await > 0);
+    assert_eq!(asked().await, 0, "read once a day");
+
+    // Whatever came of it, the chain is asked again, until it shows as many
+    // identities as slots or has had the time to.
+    let _ = singula.add_slots(&wallet, TokenId(ORBIT), 1).await;
+    assert!(asked().await > 0);
+    assert!(asked().await > 0);
+    time.set(UnixTime(at(window(), 1_200)));
+    assert!(asked().await > 0);
+    assert_eq!(asked().await, 0);
+}
+
 #[tokio::test]
 async fn takes_another_slot_when_another_device_is_on_one() {
     let wallet = LocalWallet::random();
@@ -635,10 +752,9 @@ async fn takes_another_slot_when_another_device_is_on_one() {
     // Another device derives the same right for the first slot, and opens a
     // session on it.
     let today = Epoch(window());
-    let settlement = singula.settlement(today).await.expect("reads");
-    let slots = singula.usable_slots(&wallet, &settlement, today).await;
+    let slots = singula.usable_slots(&wallet, today).await;
     let slot = &slots.expect("slots")[0];
-    let day = singula.day(&settlement, slot, today).await.expect("proves");
+    let day = singula.day(slot, today).await.expect("proves");
     let params = singula.chain().journal_params().expect("known");
     let cp = singula.control_plane(CP).await.expect("pinned");
     let request = SessionRequest::on_right(day.right, Arc::clone(&day.key), params);

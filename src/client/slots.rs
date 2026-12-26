@@ -52,6 +52,8 @@ impl Slot {
 pub(super) struct Slots {
     /// Slots another device was found on, and the window it was.
     busy: Mutex<HashMap<SlotKey, Epoch>>,
+    /// Slots whose right is made, and the last window it is made for.
+    ready: Mutex<HashMap<SlotKey, Epoch>>,
     /// Slots carrying one of this client's sessions, or about to: a slot
     /// holds one session at a time. Shared, so a [`SlotLease`] can give its
     /// slot back when dropped.
@@ -122,6 +124,17 @@ impl Drop for SlotLease {
     }
 }
 
+#[cfg(test)]
+impl Slots {
+    /// Forgets which slots are ready, as a new process would have.
+    pub(super) fn forget_ready(&self) {
+        self.ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
 impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
     /// The window a ping made at `now` belongs to: the window `now` falls
     /// in, `margin` ago.
@@ -145,10 +158,63 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
             .insert(slot, window);
     }
 
+    /// Notes that the right of `slot` for `window` is made.
+    pub(super) fn slot_ready(&self, slot: SlotKey, window: Epoch) {
+        let mut ready = self
+            .inner
+            .slots
+            .ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let last = ready.entry(slot).or_insert(window);
+        *last = (*last).max(window);
+    }
+
+    /// The slots a session started on `window` would take next, in order, so
+    /// that `sessions` of them, those under way included, can be made ready.
+    pub(super) fn next_slots(&self, slots: &[Slot], window: Epoch, sessions: usize) -> Vec<Slot> {
+        let held = self
+            .inner
+            .slots
+            .held
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (taken, free): (Vec<_>, Vec<_>) = slots
+            .iter()
+            .cloned()
+            .partition(|s| held.contains_key(&s.key()));
+        let mut free = self.in_order(free, window);
+        free.truncate(sessions.saturating_sub(taken.len()));
+        free
+    }
+
+    /// `free` in the order they are taken for a session on `window`: those no
+    /// other device was found on today first, among them those whose right is
+    /// made, and at random among equals.
+    fn in_order(&self, mut free: Vec<Slot>, window: Epoch) -> Vec<Slot> {
+        // Fisher–Yates, then a stable sort that keeps the shuffle within groups.
+        for i in (1..free.len()).rev() {
+            let j = usize::try_from(OsRng.next_u64() % (i as u64 + 1)).unwrap_or(0);
+            free.swap(i, j);
+        }
+        let state = &self.inner.slots;
+        let busy = state.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let ready = state.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        free.sort_by_key(|s| {
+            (
+                busy.get(&s.key()) == Some(&window),
+                ready.get(&s.key()).is_none_or(|last| *last < window),
+            )
+        });
+        free
+    }
+
     /// Takes one of `slots` for a new session on `window`: one that carries
     /// none of this client's sessions and is not in `tried`, preferring
-    /// those no other device was found on today, at random among equals so
-    /// devices starting at once rarely pick the same. When only slots whose
+    /// those no other device was found on today, then those whose right is
+    /// made, at random among equals so devices starting at once rarely pick
+    /// the same. When only slots whose
     /// sessions are ending are left, it waits for one. The slot stays taken
     /// while the returned [`SlotLease`] lives.
     ///
@@ -178,21 +244,12 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
             .slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (taken, mut free): (Vec<_>, Vec<_>) = slots
+        let (taken, free): (Vec<_>, Vec<_>) = slots
             .iter()
             .filter(|s| !tried.contains(&s.key()))
             .cloned()
             .partition(|s| held.contains_key(&s.key()));
-        // Fisher–Yates, then a stable sort that keeps the shuffle within groups.
-        for i in (1..free.len()).rev() {
-            let j = usize::try_from(OsRng.next_u64() % (i as u64 + 1)).unwrap_or(0);
-            free.swap(i, j);
-        }
-        {
-            let busy = state.busy.lock().unwrap_or_else(PoisonError::into_inner);
-            free.sort_by_key(|s| busy.get(&s.key()) == Some(&window));
-        }
-        let Some(slot) = free.into_iter().next() else {
+        let Some(slot) = self.in_order(free, window).into_iter().next() else {
             let soon = taken
                 .iter()
                 .any(|s| held.get(&s.key()).is_some_and(Closing::begun));

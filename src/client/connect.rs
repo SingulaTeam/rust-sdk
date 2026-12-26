@@ -28,7 +28,7 @@ use super::store::Store;
 use super::time::{SystemTime, TimeSource};
 use super::wallet::{PersonalMessage, Wallet, sign_message_checked};
 use super::{ClientError, ControlPlaneClient, Country, TunnelSettings, WalletAuth};
-use crate::chain::{Chain, DirectSettlement, Payment, Rpc, TokenId, TxHash};
+use crate::chain::{Chain, Payment, Rpc, TokenId, TxHash};
 use crate::id::{Epoch, StarId, UnixTime};
 use crate::zk::Identity;
 
@@ -92,8 +92,6 @@ struct Attempt<'a> {
     cp: &'a ControlPlaneClient,
     options: &'a ConnectOptions,
     window: Epoch,
-    /// The settlement that pays for the window.
-    settlement: DirectSettlement,
 }
 
 /// What [`Singula::connect`] should open.
@@ -448,8 +446,12 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         };
         let cp = self.choose_control_plane().await?;
         let auth = self.sign_in(wallet, cp.star()).await?;
-        cp.add_slots(&self.inner.chain, wallet, &auth, token, extra, &commitments)
-            .await
+        let added = cp
+            .add_slots(&self.inner.chain, wallet, &auth, token, extra, &commitments)
+            .await;
+        // Said even of a failure: one may come after the transaction.
+        self.holdings_changed(wallet.address()).await;
+        added
     }
 
     /// Mints `amount` of test USDC to the wallet, on a test network; see
@@ -502,8 +504,12 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
             .collect();
         let cp = self.choose_control_plane().await?;
         let auth = self.sign_in(wallet, cp.star()).await?;
-        cp.activate(&self.inner.chain, wallet, &auth, token, &commitments)
-            .await
+        let activated = cp
+            .activate(&self.inner.chain, wallet, &auth, token, &commitments)
+            .await;
+        // Said even of a failure: one may come after the transaction.
+        self.holdings_changed(wallet.address()).await;
+        activated
     }
 
     /// Opens a session and keeps it by pings on the day's right until the
@@ -534,8 +540,8 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         wallet: &W,
         options: ConnectOptions,
     ) -> Result<Connection, ClientError> {
-        let (window, settlement) = self.today().await?;
-        let slots = self.usable_slots(wallet, &settlement, window).await?;
+        let window = self.window_now()?;
+        let slots = self.usable_slots(wallet, window).await?;
         let mut candidates = match options.control_plane {
             Some(star) => Candidates::one(self.control_plane(star).await?),
             None => self.probe(&options.avoid).await?,
@@ -546,7 +552,6 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
                 cp: &cp,
                 options: &options,
                 window,
-                settlement,
             };
             match self.open_on_a_slot(&attempt, &slots).await {
                 Ok(opened) => {
@@ -568,7 +573,8 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         })
     }
 
-    /// How many of `wallet`'s slots can carry a session now:
+    /// How many of `wallet`'s slots can carry a session today, as read when
+    /// first needed today or by the last [`prepare`](Self::prepare):
     /// how many sessions it can hold at once, this device's and others'.
     ///
     /// # Errors
@@ -576,16 +582,14 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
     /// Returns [`ClientError::NotRegistered`] as [`connect`](Self::connect)
     /// would, and any error reading the chain.
     pub async fn slots<W: Wallet>(&self, wallet: &W) -> Result<usize, ClientError> {
-        let (window, settlement) = self.today().await?;
-        Ok(self.usable_slots(wallet, &settlement, window).await?.len())
+        let window = self.window_now()?;
+        Ok(self.usable_slots(wallet, window).await?.len())
     }
 
-    /// The window now, and the settlement that settles it.
-    async fn today(&self) -> Result<(Epoch, DirectSettlement), ClientError> {
-        let window = self
-            .window_at(self.now(), Duration::ZERO)
-            .ok_or(ClientError::Mismatch("the protocol has not started"))?;
-        Ok((window, self.settlement(window).await?))
+    /// The window now.
+    pub(super) fn window_now(&self) -> Result<Epoch, ClientError> {
+        self.window_at(self.now(), Duration::ZERO)
+            .ok_or(ClientError::Mismatch("the protocol has not started"))
     }
 
     /// Opens a session at `attempt`'s Control Plane on one of `slots`.
@@ -632,7 +636,7 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         slot: Slot,
     ) -> Result<OnRight, ClientError> {
         let params = self.inner.chain.journal_params()?;
-        let day = self.day(&attempt.settlement, &slot, attempt.window).await?;
+        let day = self.day(&slot, attempt.window).await?;
         let request = SessionRequest::on_right(day.right.clone(), Arc::clone(&day.key), params);
         let session = attempt
             .cp

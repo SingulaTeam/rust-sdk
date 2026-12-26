@@ -6,6 +6,33 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-26
+
+A session opens faster. What it reads from the chain took some forty requests,
+one after another; now it takes about ten, those that do not depend on one
+another at once, and none but one if it was prepared for.
+
+### Added
+
+- `Singula::prepare`: reads what the day's rights are proved by and proves
+  them, ahead of `connect`. Call it when the application starts.
+- `Chain::offers`: the ways a wallet can pay for an Orbit, in one request; and
+  `Chain::stars`: several Stars in one.
+
+### Changed
+
+- Reads of the chain that go together are made in one `eth_call`, through
+  `Multicall3`; on a chain without it, one by one as before.
+- What rights for a day are proved by is read once a day.
+- A slot's right is kept in the `Store` for its day, as a secret, so a restart
+  does not prove it again.
+- The record of a node asked for by name is read while the node answers.
+
+### Fixed
+
+- Slots added to an Orbit carry sessions at once. A client that had connected
+  before that day did not see them until the next one, or a restart.
+
 ## [0.6.1] - 2026-12-26
 
 ### Fixed

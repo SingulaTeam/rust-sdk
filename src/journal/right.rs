@@ -82,6 +82,35 @@ impl Right {
         RightId(self.nullifier.0)
     }
 
+    /// The length of [`encode`](Self::encode)'s record.
+    #[cfg(feature = "client")]
+    const LEN: usize = 1 + 8 + 13 * 32;
+
+    /// The right a record of [`encode`](Self::encode)'s holds; `None` if it
+    /// is none.
+    #[cfg(feature = "client")]
+    pub(crate) fn decode(record: &[u8]) -> Option<Self> {
+        let record: &[u8; Self::LEN] = record.try_into().ok()?;
+        let (kind, rest) = record.split_first()?;
+        let (window, words) = rest.split_first_chunk::<8>()?;
+        if *kind != Kind::Right as u8 {
+            return None;
+        }
+        let word = |i: usize| -> [u8; 32] {
+            let mut word = [0; 32];
+            word.copy_from_slice(&words[i * 32..(i + 1) * 32]);
+            word
+        };
+        Some(Self {
+            window: Epoch(u64::from_be_bytes(*window)),
+            nullifier: Nullifier(word(0)),
+            root: word(1),
+            key: PublicKey::from_coordinates(word(2), word(3))?,
+            tag_commit: word(4),
+            points: std::array::from_fn(|i| word(5 + i)),
+        })
+    }
+
     /// The journal record, 425 bytes, as a Control Plane takes it:
     ///
     /// ```text

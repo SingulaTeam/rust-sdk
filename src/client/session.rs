@@ -7,7 +7,7 @@ use super::proto::client as wire;
 use super::proto::client::client_message::Message as Outbound;
 use super::proto::client::control_plane_message::Message as Inbound;
 use super::{ClientError, ControlPlaneClient, Country};
-use crate::chain::{Chain, Role, Rpc};
+use crate::chain::{Chain, ChainError, Role, Rpc, Star};
 use crate::id::{RequestId, SessionId, StarId};
 use crate::journal::{JournalParams, Right, RightKey};
 use crate::session::{Credentials, SealedCredentials, SessionKeypair};
@@ -208,15 +208,21 @@ impl ControlPlaneClient {
             node_star_id: request.node.map_or(0, |n| n.0),
             ledger,
         };
-        let answer = self
-            .ask(&request, &session_request, &keypair, &id)
-            .await
-            .map_err(NotOpened::refused)?;
+        // The record of a node asked for by name is read while it answers.
+        let record = async {
+            match request.node {
+                Some(node) => Some(chain.star(node).await),
+                None => None,
+            }
+        };
+        let (answer, record) =
+            tokio::join!(self.ask(&request, &session_request, &keypair, &id), record);
+        let answer = answer.map_err(NotOpened::refused)?;
 
         // From here on the Control Plane has admitted the session, which holds
         // the right: one the client refuses is ended.
         let (session, node, credentials) =
-            match verify(chain, &keypair, request.node, &answer).await {
+            match verify(chain, &keypair, request.node, record, &answer).await {
                 Ok(opened) => opened,
                 Err(error) => {
                     if let Ok(id) = answer.session_uuid.parse() {
@@ -319,11 +325,13 @@ impl ControlPlaneClient {
 }
 
 /// Checks a node's answer against the chain and opens it: the session, the
-/// node, and the node's credentials.
+/// node, and the node's credentials. `record` is what the chain holds of the
+/// node asked for, if one was.
 async fn verify<R: Rpc>(
     chain: &Chain<R>,
     keypair: &SessionKeypair,
     asked_for: Option<StarId>,
+    record: Option<Result<Option<Star>, ChainError>>,
     answer: &wire::SessionCredentials,
 ) -> Result<(SessionId, StarId, Credentials), ClientError> {
     let session: SessionId = answer
@@ -341,7 +349,11 @@ async fn verify<R: Rpc>(
             "the answer is from another node than the one asked for",
         ));
     }
-    let star = chain.star(node).await?.ok_or(ClientError::Untrusted(
+    let record = match record {
+        Some(record) => record,
+        None => chain.star(node).await,
+    };
+    let star = record?.ok_or(ClientError::Untrusted(
         "the answer names no registered Star",
     ))?;
     if star.role != Role::Node {

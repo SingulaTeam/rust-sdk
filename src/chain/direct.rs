@@ -11,6 +11,7 @@
 use alloy_primitives::{B256, U256};
 use alloy_sol_types::{SolError as _, SolEvent as _};
 
+use super::batch::Batch;
 use super::contracts::{
     IDirectSettlement, IJournalSettlement, IRightVerifiers, IServiceClock, ISingulaRightVerifier,
     ISubscriberRegistryV2,
@@ -25,6 +26,9 @@ const WINDOW: u64 = 86_400;
 
 /// Leaves per call.
 const PAGE: u64 = 500;
+
+/// Pages of leaves per request: about 160 KB of them.
+const PAGES_AT_ONCE: usize = 10;
 
 /// A network's direct settlement: the contract, the first window it
 /// settles, and the contracts it checks rights against.
@@ -171,11 +175,15 @@ impl<R: Rpc> Chain<R> {
             "JournalSettlement",
         )?;
         // The contract and its first window, as one block set them.
-        let block = Block::Number(self.rpc.block_number().await?);
-        let direct = match self
-            .read(journal, IJournalSettlement::directCall {}, block, "direct")
-            .await
-        {
+        let mut batch = Batch::default();
+        let direct = batch.ask(journal, &IJournalSettlement::directCall {}, "direct");
+        let from = batch.ask(
+            journal,
+            &IJournalSettlement::switchWindowCall {},
+            "switchWindow",
+        );
+        let answers = self.read_all(batch).await?;
+        let direct = match answers.take(&direct) {
             // No such function: a call that matches none reverts with nothing.
             Err(ChainError::Rpc(RpcError::Reverted(data))) if data.is_empty() => return Ok(None),
             other => other?,
@@ -183,39 +191,25 @@ impl<R: Rpc> Chain<R> {
         let Some(address) = entry(direct) else {
             return Ok(None);
         };
-        let from = self
-            .read(
-                journal,
-                IJournalSettlement::switchWindowCall {},
-                block,
-                "switchWindow",
-            )
-            .await?;
-        let subscribers = self
-            .read(
-                address,
-                IDirectSettlement::subscribersCall {},
-                block,
-                "subscribers",
-            )
-            .await?;
-        let clock = self
-            .read(address, IDirectSettlement::clockCall {}, block, "clock")
-            .await?;
-        let verifiers = self
-            .read(
-                address,
-                IDirectSettlement::verifiersCall {},
-                block,
-                "verifiers",
-            )
-            .await?;
+        let from = answers.take(&from)?;
+
+        let mut batch = Batch::default();
+        let subscribers = batch.ask(
+            address,
+            &IDirectSettlement::subscribersCall {},
+            "subscribers",
+        );
+        let clock = batch.ask(address, &IDirectSettlement::clockCall {}, "clock");
+        let verifiers = batch.ask(address, &IDirectSettlement::verifiersCall {}, "verifiers");
+        let answers = self.read_all(batch).await?;
         Ok(Some(DirectSettlement {
             address,
             from: Epoch(from),
-            subscribers: entry(subscribers).ok_or(ChainError::OutOfRange("subscribers"))?,
-            clock: entry(clock).ok_or(ChainError::OutOfRange("clock"))?,
-            verifiers: entry(verifiers).ok_or(ChainError::OutOfRange("verifiers"))?,
+            subscribers: entry(answers.take(&subscribers)?)
+                .ok_or(ChainError::OutOfRange("subscribers"))?,
+            clock: entry(answers.take(&clock)?).ok_or(ChainError::OutOfRange("clock"))?,
+            verifiers: entry(answers.take(&verifiers)?)
+                .ok_or(ChainError::OutOfRange("verifiers"))?,
         }))
     }
 
@@ -298,7 +292,7 @@ impl<R: Rpc> Chain<R> {
     }
 
     /// The leaves of the subscriber tree from position `first` on, in
-    /// order, and the registry's root, all read against one block: from 0
+    /// order, and the registry's root, all as one block held them: from 0
     /// for the whole tree, or from the size of a tree kept to bring it up
     /// to date.
     ///
@@ -313,44 +307,56 @@ impl<R: Rpc> Chain<R> {
         first: u64,
     ) -> Result<SubscriberLeaves, ChainError> {
         let registry = direct.subscribers;
-        let block = Block::Number(self.rpc.block_number().await?);
-        let root = self
-            .read(registry, ISubscriberRegistryV2::rootCall {}, block, "root")
-            .await?;
-        let total = self
-            .read(
-                registry,
-                ISubscriberRegistryV2::totalLeavesCall {},
-                block,
-                "totalLeaves",
-            )
-            .await?;
-        let total = to_u64(total, "totalLeaves")?;
+        let page_from = |start| ISubscriberRegistryV2::leavesSliceCall {
+            start: U256::from(start),
+            count: U256::from(PAGE),
+        };
+        // The root, the size and the first page together, as one block has
+        // them: a tree kept is seldom further behind than a page.
+        let mut batch = Batch::default();
+        let root = batch.ask(registry, &ISubscriberRegistryV2::rootCall {}, "root");
+        let total = batch.ask(
+            registry,
+            &ISubscriberRegistryV2::totalLeavesCall {},
+            "totalLeaves",
+        );
+        let page = batch.ask(registry, &page_from(first), "leavesSlice");
+        let answers = self.read_all(batch).await?;
+        let root = answers.take(&root)?;
+        let total = to_u64(answers.take(&total)?, "totalLeaves")?;
         // The registry only grows: a tree kept that is larger is another's.
         if total < first {
             return Err(ChainError::Inconsistent("totalLeaves"));
         }
 
         let mut leaves = Vec::with_capacity(usize::try_from(total - first).unwrap_or(0));
-        let mut start = first;
-        while start < total {
-            let page = self
-                .read(
-                    registry,
-                    ISubscriberRegistryV2::leavesSliceCall {
-                        start: U256::from(start),
-                        count: U256::from(PAGE),
-                    },
-                    block,
-                    "leavesSlice",
-                )
-                .await?;
-            let expected = PAGE.min(total - start);
-            if page.len() as u64 != expected {
+        let mut add = |start: u64, page: Vec<U256>| {
+            // Leaves are never changed, so a page read after the root holds
+            // the same ones, and perhaps some added since.
+            let expected = usize::try_from(PAGE.min(total - start)).unwrap_or(usize::MAX);
+            if page.len() < expected {
                 return Err(ChainError::Inconsistent("leavesSlice"));
             }
-            leaves.extend(page.iter().map(U256::to_be_bytes::<32>));
-            start += expected;
+            leaves.extend(page[..expected].iter().map(U256::to_be_bytes::<32>));
+            Ok(())
+        };
+        if total > first {
+            add(first, answers.take(&page)?)?;
+        }
+        let starts: Vec<u64> = (first..total)
+            .step_by(usize::try_from(PAGE).unwrap_or(usize::MAX))
+            .skip(1)
+            .collect();
+        for starts in starts.chunks(PAGES_AT_ONCE) {
+            let mut batch = Batch::default();
+            let pages: Vec<_> = starts
+                .iter()
+                .map(|&start| (start, batch.ask(registry, &page_from(start), "leavesSlice")))
+                .collect();
+            let answers = self.read_all(batch).await?;
+            for (start, page) in &pages {
+                add(*start, answers.take(page)?)?;
+            }
         }
         Ok(SubscriberLeaves {
             first,
@@ -373,8 +379,24 @@ impl<R: Rpc> Chain<R> {
         direct: &DirectSettlement,
         token: TokenId,
     ) -> Result<Vec<Registration>, ChainError> {
-        let from = self.directory_param(SUBSCRIBER_REGISTRY_FROM).await?;
+        let from = self.subscribers_since().await?;
         let to = self.rpc.block_number().await?;
+        self.registrations_in(direct, token, from, to).await
+    }
+
+    /// The block the directory says the subscriber registries begin at.
+    pub(crate) async fn subscribers_since(&self) -> Result<u64, ChainError> {
+        self.directory_param(SUBSCRIBER_REGISTRY_FROM).await
+    }
+
+    /// [`registrations`](Self::registrations) in blocks `from` to `to`.
+    pub(crate) async fn registrations_in(
+        &self,
+        direct: &DirectSettlement,
+        token: TokenId,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<Registration>, ChainError> {
         let mut filter = LogFilter::new(
             direct.subscribers,
             vec![ISubscriberRegistryV2::Registered::SIGNATURE_HASH.0],
@@ -450,11 +472,6 @@ mod tests {
             .expect("is set")
     }
 
-    /// The blocks the calls after the two at connection were made at.
-    fn blocks_after_connecting(chain: &Chain<MockRpc>) -> Vec<Block> {
-        chain.rpc().blocks_seen.lock().expect("not poisoned")[2..].to_vec()
-    }
-
     #[test]
     fn a_window_is_the_journals_blocks() {
         use crate::journal::{BLOCK_SECONDS, BLOCKS};
@@ -499,15 +516,15 @@ mod tests {
         let chain = Chain::connect(with_direct(), SEPOLIA)
             .await
             .expect("connects");
+        let before = chain.rpc().requests();
         let d = direct(&chain).await;
+        assert_eq!(chain.rpc().requests() - before, 2);
         assert_eq!(
             (d.address, d.from, d.subscribers, d.clock, d.verifiers),
             (DIRECT, Epoch(200), SUBSCRIBERS, CLOCK, VERIFIERS)
         );
         assert!(!d.settles(Epoch(199)));
         assert!(d.settles(Epoch(200)));
-        let seen = blocks_after_connecting(&chain);
-        assert!(seen.iter().all(|b| *b == Block::Number(1_000)), "{seen:?}");
     }
 
     #[tokio::test]
@@ -588,12 +605,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_the_tree_against_one_block() {
+    async fn reads_the_tree_page_by_page() {
         let chain = Chain::connect(with_leaves(1_203, U256::from(9)), SEPOLIA)
             .await
             .expect("connects");
         let d = direct(&chain).await;
+        let before = chain.rpc().requests();
         let tree = chain.subscriber_leaves(&d, 0).await.expect("reads");
+        assert_eq!(
+            chain.rpc().requests() - before,
+            2,
+            "the pages after the first go together"
+        );
         assert_eq!(tree.first, 0);
         assert_eq!(tree.leaves.len(), 1_203);
         assert_eq!(
@@ -601,8 +624,6 @@ mod tests {
             U256::from(1_202 * 3 + 1).to_be_bytes::<32>()
         );
         assert_eq!(tree.root, U256::from(9).to_be_bytes::<32>());
-        let seen = blocks_after_connecting(&chain);
-        assert!(seen.iter().all(|b| *b == Block::Number(1_000)), "{seen:?}");
     }
 
     #[tokio::test]
