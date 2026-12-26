@@ -106,8 +106,6 @@ pub(in crate::client) struct MockLedger {
     pub(in crate::client) acks: Acks,
     /// Whether it admits new sessions.
     pub(in crate::client) admitting: bool,
-    /// Whether it leaves the end of a session unanswered.
-    pub(in crate::client) deaf: bool,
     /// Whether a right may open one more session.
     pub(in crate::client) openings_allowed: bool,
     /// The Control Plane its challenges name; this one unless a test lies.
@@ -135,7 +133,6 @@ impl MockLedger {
             statuses: HashMap::new(),
             acks: Acks::Signed,
             admitting: true,
-            deaf: false,
             openings_allowed: true,
             challenge_names: None,
         }

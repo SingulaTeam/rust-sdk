@@ -58,6 +58,10 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How long after its window's end a ping is still taken, in seconds.
 const LAST_PING: u64 = 60;
 
+/// How long the application has, once it hears that the client gave up on the
+/// session, to say how long its Control Plane is told, or that it is not.
+const HEAD_START: Duration = Duration::from_millis(250);
+
 /// A session opened on a right, and what keeping it needs.
 pub(super) struct OnRight {
     pub(super) session: Session,
@@ -397,13 +401,21 @@ impl<R: Rpc + 'static, S: Store + 'static> Pinger<R, S> {
         // The application need not wait for the Control Plane to hear of the
         // end; a new session that needs this slot does.
         self.lease.closing().begin();
+        let given_up = reason != EndReason::Closed;
         self.emit(Event::Ended(reason));
         let Ok(params) = self.singula.chain().journal_params() else {
             return;
         };
-        let telling = self
-            .admitting
-            .end_or_leave(params, &self.known_by, self.session.id());
+        let telling = async {
+            if given_up {
+                // The application hears of the end only now, and may have no
+                // one told.
+                tokio::time::sleep(HEAD_START).await;
+            }
+            self.admitting
+                .end_or_leave(params, &self.known_by, self.session.id())
+                .await;
+        };
         let out_of_time = async {
             let limit = limit.await;
             // Even a sleep of no time lets the other side run once.
