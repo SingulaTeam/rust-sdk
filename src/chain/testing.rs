@@ -2,9 +2,12 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alloy_sol_types::SolCall;
 
+use super::batch::MULTICALL3;
+use super::contracts::IMulticall3;
 use super::rpc::{Block, Header, Log, LogFilter, Rpc, RpcError};
 use crate::id::{Address, UnixTime};
 
@@ -37,6 +40,10 @@ pub(crate) struct MockRpc {
     pub(crate) log_queries: Mutex<u32>,
     /// Block timestamps set by a test; others are 1000 plus the number.
     pub(crate) times: HashMap<u64, i64>,
+    /// Whether `Multicall3` stands on it.
+    pub(crate) multicall: bool,
+    /// How many requests were made.
+    requests: AtomicUsize,
 }
 
 impl MockRpc {
@@ -52,7 +59,18 @@ impl MockRpc {
             max_span: u64::MAX,
             log_queries: Mutex::new(0),
             times: HashMap::new(),
+            multicall: true,
+            requests: AtomicUsize::new(0),
         }
+    }
+
+    /// How many requests were made of it so far.
+    pub(crate) fn requests(&self) -> usize {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    fn requested(&self) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Answer `call` on `to` with `ret`, encoded as the function returns it.
@@ -101,6 +119,7 @@ impl Rpc for MockRpc {
     }
 
     fn block_number(&self) -> impl Future<Output = Result<u64, RpcError>> + Send {
+        self.requested();
         std::future::ready(Ok(self.block))
     }
 
@@ -110,7 +129,12 @@ impl Rpc for MockRpc {
         data: &[u8],
         block: Block,
     ) -> impl Future<Output = Result<Vec<u8>, RpcError>> + Send {
-        std::future::ready(self.respond(to, data, block))
+        self.requested();
+        std::future::ready(if to == MULTICALL3 && self.multicall {
+            self.respond_to_all(data, block)
+        } else {
+            self.respond(to, data, block)
+        })
     }
 
     fn header(&self, block: Block) -> impl Future<Output = Result<Header, RpcError>> + Send {
@@ -127,6 +151,7 @@ impl Rpc for MockRpc {
     }
 
     fn logs(&self, filter: &LogFilter) -> impl Future<Output = Result<Vec<Log>, RpcError>> + Send {
+        self.requested();
         if let Ok(mut n) = self.log_queries.lock() {
             *n += 1;
         }
@@ -185,6 +210,30 @@ impl MockRpc {
 }
 
 impl MockRpc {
+    /// What `Multicall3` answers.
+    fn respond_to_all(&self, data: &[u8], block: Block) -> Result<Vec<u8>, RpcError> {
+        let request = IMulticall3::aggregate3Call::abi_decode(data)
+            .map_err(|_| RpcError::Malformed("aggregate3"))?;
+        let results: Vec<_> = request
+            .calls
+            .iter()
+            .map(
+                |c| match self.respond(Address(c.target.into_array()), &c.callData, block) {
+                    Ok(out) => Ok((true, out)),
+                    Err(RpcError::Reverted(data)) => Ok((false, data)),
+                    Err(e) => Err(e),
+                },
+            )
+            .map(|r| {
+                r.map(|(success, data)| IMulticall3::Result {
+                    success,
+                    returnData: data.into(),
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(IMulticall3::aggregate3Call::abi_encode_returns(&results))
+    }
+
     /// What `call` answers: the canned reply, after noting the block asked at.
     fn respond(&self, to: Address, data: &[u8], block: Block) -> Result<Vec<u8>, RpcError> {
         self.blocks_seen

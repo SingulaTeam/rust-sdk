@@ -4,19 +4,25 @@
 //! |--------------------------------------------|--------------------------------------------|--------|
 //! | `identity/<wallet>`                        | the wallet's identity secret               | yes    |
 //! | `sign-in/<cp>/<wallet>`                    | the wallet's sign-in to a Control Plane    | yes    |
+//! | `right/<wallet>/<slot>`                    | the slot's right for its last window       | yes    |
 //! | `subscriber-tree/<chain>/<registry>`       | the subscriber tree, every level           | no     |
 //! | `proving-key/<sha256>`                     | a circuit's proving key, by its hash       | no     |
 //!
 //! An identity takes a wallet signature to derive and a sign-in another;
-//! keeping them saves the user a prompt on every start. The tree takes minutes to hash on a phone once it is large, and a
-//! proving key megabytes to download.
+//! keeping them saves the user a prompt on every start. A right takes a phone
+//! a second or more to prove, and serves a whole day; it names what the slot
+//! did that day, so it is kept as a secret. The tree takes minutes to hash on
+//! a phone once it is large, and a proving key megabytes to download.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use super::auth::WalletAuth;
 use super::store::{Key, Store, StoreError};
 use super::wallet::WalletSignature;
+use crate::chain::DirectSettlement;
 use crate::id::{Address, StarId, UnixTime};
+use crate::journal::Right;
 use crate::zk::{Group, Identity};
 
 /// The [`Store`] seen as the SDK's records.
@@ -92,6 +98,40 @@ impl<S: Store> Records<'_, S> {
             .await
     }
 
+    /// The right last made for slot `slot` of `wallet`, if it was made under
+    /// `settlement`. `None` too if what was kept does not read as one: it is
+    /// proved again then.
+    pub(crate) async fn right(
+        &self,
+        wallet: Address,
+        slot: u8,
+        settlement: &DirectSettlement,
+    ) -> Result<Option<Right>, StoreError> {
+        let Some(bytes) = self.0.get(&right_key(wallet, slot)).await? else {
+            return Ok(None);
+        };
+        let Some((record, digest)) = bytes.split_last_chunk::<32>() else {
+            return Ok(None);
+        };
+        Ok((right_digest(record, settlement) == *digest)
+            .then(|| Right::decode(record))
+            .flatten())
+    }
+
+    /// Keeps `right`, made under `settlement`, in place of the slot's last.
+    pub(crate) async fn keep_right(
+        &self,
+        wallet: Address,
+        slot: u8,
+        settlement: &DirectSettlement,
+        right: &Right,
+    ) -> Result<(), StoreError> {
+        let mut bytes = right.encode();
+        let digest = right_digest(&bytes, settlement);
+        bytes.extend_from_slice(&digest);
+        self.0.put(&right_key(wallet, slot), &bytes).await
+    }
+
     /// The subscriber tree of registry `registry` on chain `chain`, as last
     /// kept; `None` if none was, or what was kept does not read as a tree —
     /// it is built again from the chain then.
@@ -148,6 +188,20 @@ fn sign_in_key(cp: StarId, wallet: Address) -> Key {
     Key::secret(format!("sign-in/{}/{}", cp.0, hex_address(wallet)))
 }
 
+fn right_key(wallet: Address, slot: u8) -> Key {
+    Key::secret(format!("right/{}/{slot}", hex_address(wallet)))
+}
+
+/// Tells a right kept whole, and made under `settlement`, from any other.
+fn right_digest(record: &[u8], settlement: &DirectSettlement) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(settlement.address.0)
+        .chain_update(settlement.subscribers.0)
+        .chain_update(record)
+        .finalize()
+        .into()
+}
+
 fn tree_key(chain: u64, registry: Address) -> Key {
     Key::public(format!("subscriber-tree/{chain}/{}", hex_address(registry)))
 }
@@ -179,6 +233,8 @@ mod tests {
     use super::super::store::MemoryStore;
     use super::super::wallet::{LocalWallet, Wallet as _};
     use super::*;
+    use crate::id::Epoch;
+    use crate::journal::{JournalParams, Nullifier};
 
     #[tokio::test]
     async fn keeps_an_identity_and_a_sign_in() {
@@ -213,6 +269,45 @@ mod tests {
                 .expect("reads"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_right_comes_back_whole_and_under_its_settlement_only() {
+        let store = MemoryStore::new();
+        let records = Records(&store);
+        let wallet = Address([1; 20]);
+        let settlement = |subscribers: u8| DirectSettlement {
+            address: Address([2; 20]),
+            from: Epoch(1),
+            subscribers: Address([subscribers; 20]),
+            clock: Address([4; 20]),
+            verifiers: Address([5; 20]),
+        };
+        let key = Identity::from_signature("0xabc")
+            .right_key(JournalParams::new(1, Address([6; 20])), Epoch(9))
+            .public_key();
+        let points = std::array::from_fn(|i| [u8::try_from(i).unwrap_or(0) + 10; 32]);
+        let right = Right::new(Epoch(9), Nullifier([7; 32]), [8; 32], key, [9; 32], points);
+        records
+            .keep_right(wallet, 2, &settlement(3), &right)
+            .await
+            .expect("keeps");
+        let kept = async |slot, subscribers| {
+            records
+                .right(wallet, slot, &settlement(subscribers))
+                .await
+                .expect("reads")
+        };
+        assert_eq!(kept(2, 3).await, Some(right));
+        assert_eq!(kept(1, 3).await, None, "another slot's");
+        assert_eq!(kept(2, 4).await, None, "made for another registry");
+
+        let name = right_key(wallet, 2);
+        assert!(name.is_secret());
+        let mut bytes = store.get(&name).await.expect("reads").expect("kept");
+        bytes[200] ^= 1;
+        store.put(&name, &bytes).await.expect("puts");
+        assert_eq!(kept(2, 3).await, None, "spoiled since");
     }
 
     #[tokio::test]

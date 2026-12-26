@@ -22,6 +22,7 @@
 //! # }
 //! ```
 
+mod batch;
 pub(crate) mod contracts;
 mod deployment;
 mod direct;
@@ -48,7 +49,7 @@ pub use deployment::{Clock, Contracts, Deployment, Network};
 pub use direct::{DirectSettlement, Registration, SubscriberLeaves};
 #[cfg(feature = "http")]
 pub use http::HttpRpc;
-pub use payments::{GasOp, Payment, fee_ceiling};
+pub use payments::{GasOp, Offer, Payment, fee_ceiling};
 pub use rpc::{Block, Header, Log, LogFilter, Rpc, RpcError};
 pub use stars::{ControlPlane, Role, Star};
 pub use subscriptions::{Subscription, TokenId, TxHash};
@@ -233,6 +234,12 @@ impl<R: Rpc> Chain<R> {
     #[must_use]
     pub fn rpc(&self) -> &R {
         &self.rpc
+    }
+
+    /// The number of the chain's latest block.
+    #[cfg(feature = "client")]
+    pub(crate) async fn latest_block(&self) -> Result<u64, ChainError> {
+        Ok(self.rpc.block_number().await?)
     }
 
     /// Calls `call` on `to`, named `method` in errors.

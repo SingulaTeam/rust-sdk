@@ -4,6 +4,7 @@ use std::num::NonZeroU16;
 
 use alloy_primitives::U256;
 
+use super::batch::{Answers, Asked, Batch};
 use super::contracts::{ICPEndpointRegistry, IStarRegistry};
 use super::{Block, Chain, ChainError, Rpc, entry, required, to_alloy, to_u64, unix_time};
 use crate::id::{Address, Epoch, StarId, UnixTime};
@@ -61,35 +62,32 @@ impl<R: Rpc> Chain<R> {
     ///
     /// Returns [`ChainError`] if the read fails.
     pub async fn star(&self, id: StarId) -> Result<Option<Star>, ChainError> {
+        Ok(self.stars(&[id]).await?.pop().flatten())
+    }
+
+    /// The Stars with these ids, in the order asked, `None` for each there is
+    /// none of: in one request, however many.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChainError`] if the read fails.
+    pub async fn stars(&self, ids: &[StarId]) -> Result<Vec<Option<Star>>, ChainError> {
         let registry = required(self.deployment.contracts.star_registry, "StarRegistry")?;
-        let info = self
-            .read(
-                registry,
-                IStarRegistry::getStarCall {
+        let mut batch = Batch::default();
+        let asked: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let call = IStarRegistry::getStarCall {
                     starId: U256::from(id.0),
-                },
-                Block::Latest,
-                "getStar",
-            )
-            .await?;
-        let role = match info.role {
-            // `Role.None`: no Star was ever registered here, or it was removed.
-            0 => return Ok(None),
-            1 => Role::Node,
-            2 => Role::ControlPlane,
-            3 => Role::Banned,
-            _ => return Err(ChainError::OutOfRange("getStar")),
-        };
-        let (Some(owner), Some(signer)) = (entry(info.owner), entry(info.signer)) else {
-            return Err(ChainError::OutOfRange("getStar"));
-        };
-        Ok(Some(Star {
-            id,
-            owner,
-            signer,
-            role,
-            registered_in: Epoch(info.registerEpoch),
-        }))
+                };
+                (*id, batch.ask(registry, &call, "getStar"))
+            })
+            .collect();
+        let answers = self.read_all(batch).await?;
+        asked
+            .iter()
+            .map(|(id, info)| star(*id, &answers.take(info)?))
+            .collect()
     }
 
     /// The Star whose signer key is `signer`, if any.
@@ -152,29 +150,16 @@ impl<R: Rpc> Chain<R> {
                 })
             })
             .collect::<Result<Vec<_>, ChainError>>()?;
-        for cp in &mut planes {
-            cp.reality_key = self.reality_key(registry, cp.star).await;
+        let mut batch = Batch::default();
+        let keys: Vec<_> = planes
+            .iter()
+            .map(|cp| batch.ask(registry, &reality_key_of(cp.star), "getRealityKey"))
+            .collect();
+        let answers = self.read_all(batch).await?;
+        for (cp, key) in planes.iter_mut().zip(&keys) {
+            cp.reality_key = reality_key(&answers, key);
         }
         Ok(planes)
-    }
-
-    /// A Control Plane's REALITY key, if it published one. A registry from
-    /// before fronts has none to give, and a failed read is no key: the
-    /// endpoint itself still works.
-    async fn reality_key(&self, registry: Address, star: StarId) -> Option<[u8; 32]> {
-        let key = self
-            .read(
-                registry,
-                ICPEndpointRegistry::getRealityKeyCall {
-                    starId: U256::from(star.0),
-                },
-                Block::Latest,
-                "getRealityKey",
-            )
-            .await
-            .ok()?;
-        let key: [u8; 32] = key.0;
-        (key != [0; 32]).then_some(key)
     }
 
     /// Control Plane `id`'s endpoint, or `None` if it has none or no longer
@@ -188,16 +173,14 @@ impl<R: Rpc> Chain<R> {
             self.deployment.contracts.control_plane_registry,
             "CPEndpointRegistry",
         )?;
-        let e = self
-            .read(
-                registry,
-                ICPEndpointRegistry::getEndpointCall {
-                    starId: U256::from(id.0),
-                },
-                Block::Latest,
-                "getEndpoint",
-            )
-            .await?;
+        let mut batch = Batch::default();
+        let endpoint = ICPEndpointRegistry::getEndpointCall {
+            starId: U256::from(id.0),
+        };
+        let endpoint = batch.ask(registry, &endpoint, "getEndpoint");
+        let key = batch.ask(registry, &reality_key_of(id), "getRealityKey");
+        let answers = self.read_all(batch).await?;
+        let e = answers.take(&endpoint)?;
         if !e.active {
             return Ok(None);
         }
@@ -206,7 +189,46 @@ impl<R: Rpc> Chain<R> {
             host: e.host,
             port: NonZeroU16::new(e.port),
             updated_at: unix_time(e.updatedAt, "getEndpoint")?,
-            reality_key: self.reality_key(registry, id).await,
+            reality_key: reality_key(&answers, &key),
         }))
     }
+}
+
+/// Star `id` as the registry describes it, or `None` if it holds none.
+fn star(id: StarId, info: &IStarRegistry::StarInfo) -> Result<Option<Star>, ChainError> {
+    let role = match info.role {
+        // `Role.None`: no Star was ever registered here, or it was removed.
+        0 => return Ok(None),
+        1 => Role::Node,
+        2 => Role::ControlPlane,
+        3 => Role::Banned,
+        _ => return Err(ChainError::OutOfRange("getStar")),
+    };
+    let (Some(owner), Some(signer)) = (entry(info.owner), entry(info.signer)) else {
+        return Err(ChainError::OutOfRange("getStar"));
+    };
+    Ok(Some(Star {
+        id,
+        owner,
+        signer,
+        role,
+        registered_in: Epoch(info.registerEpoch),
+    }))
+}
+
+fn reality_key_of(star: StarId) -> ICPEndpointRegistry::getRealityKeyCall {
+    ICPEndpointRegistry::getRealityKeyCall {
+        starId: U256::from(star.0),
+    }
+}
+
+/// A Control Plane's REALITY key, if it published one. A registry from
+/// before fronts has none to give, and a failed read is no key: the
+/// endpoint itself still works.
+fn reality_key(
+    answers: &Answers,
+    asked: &Asked<ICPEndpointRegistry::getRealityKeyCall>,
+) -> Option<[u8; 32]> {
+    let key: [u8; 32] = answers.take(asked).ok()?.0;
+    (key != [0; 32]).then_some(key)
 }
