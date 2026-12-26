@@ -1,15 +1,12 @@
 //! What direct settlement reads from the chain: whether a window settles
 //! directly, the tree a right is proved against, the leaves an Orbit added
-//! to it, a window's end in service time, the proving key a window's rights
-//! verify under, and how often a session pings.
+//! to it, a window's end in service time, and the proving key a window's
+//! rights verify under.
 //!
 //! The contracts come from the settlement contract itself:
 //! `JournalSettlement` names the direct settlement it hands windows over to,
 //! and that names the registry, clock and verifiers it checks rights
 //! against. A right built on what they say is one the contract accepts.
-
-use std::ops::RangeInclusive;
-use std::time::Duration;
 
 use alloy_primitives::{B256, U256};
 use alloy_sol_types::{SolError as _, SolEvent as _};
@@ -22,17 +19,6 @@ use super::journal::SUBSCRIBER_REGISTRY_FROM;
 use super::rpc::{Log, LogFilter, RpcError};
 use super::{Block, Chain, ChainError, Rpc, TokenId, entry, required, to_u64};
 use crate::id::{Address, Epoch};
-
-/// The network parameter: the most two pings of a session may lie apart for
-/// its Control Plane to acknowledge the blocks between them.
-const BLOCK_GAP: &str = "blockGap";
-
-/// The block gap while the network sets none: one minute.
-pub const BLOCK_GAP_DEFAULT: Duration = Duration::from_secs(60);
-
-/// The range a published block gap must fall in; a value outside it is
-/// taken for a mistake, as the Control Planes take it.
-const BLOCK_GAP_RANGE: RangeInclusive<u64> = 30..=240;
 
 /// A window's length, in seconds of service time as of calendar time.
 const WINDOW: u64 = 86_400;
@@ -311,20 +297,6 @@ impl<R: Rpc> Chain<R> {
         Ok(hash.0)
     }
 
-    /// The most two pings of a session may lie apart for its Control Plane
-    /// to acknowledge the blocks between them, as the network sets it:
-    /// [`BLOCK_GAP_DEFAULT`] while it sets none, or sets one outside 30
-    /// seconds to 4 minutes. A client pings every third of it, so losing two
-    /// pings in a row costs no block.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ChainError`] if the directory cannot be read.
-    pub async fn block_gap(&self) -> Result<Duration, ChainError> {
-        self.network_param(BLOCK_GAP, BLOCK_GAP_DEFAULT, BLOCK_GAP_RANGE)
-            .await
-    }
-
     /// The leaves of the subscriber tree from position `first` on, in
     /// order, and the registry's root, all read against one block: from 0
     /// for the whole tree, or from the size of a tree kept to bring it up
@@ -583,33 +555,6 @@ mod tests {
             chain.proving_key_hash(&d, Epoch(201)).await.expect("reads"),
             [7; 32]
         );
-    }
-
-    #[tokio::test]
-    async fn the_block_gap_is_the_networks_within_its_range() {
-        let huge = U256::from(u64::MAX) + U256::from(60);
-        for (published, want) in [
-            (U256::ZERO, 60u64),
-            (U256::from(120), 120),
-            (U256::from(29), 60),
-            (U256::from(241), 60),
-            (huge, 60),
-        ] {
-            let mut rpc = MockRpc::sepolia();
-            rpc.answer(
-                SEPOLIA.directory,
-                &ISingulaProtocol::paramCall {
-                    name: name(BLOCK_GAP).into(),
-                },
-                &published,
-            );
-            let chain = Chain::connect(rpc, SEPOLIA).await.expect("connects");
-            assert_eq!(
-                chain.block_gap().await.expect("reads"),
-                Duration::from_secs(want),
-                "published {published}"
-            );
-        }
     }
 
     /// A registry of `total` leaves, `i * 3 + 1` each, with `root`.

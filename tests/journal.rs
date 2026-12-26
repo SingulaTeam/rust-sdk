@@ -1,13 +1,12 @@
 //! The journal's records against the settlement contract's own vectors.
 //!
 //! `direct-vectors.json` was computed by the settlement contracts on a local
-//! chain: key hashes, tag commitments and the tag permutation, a right's
-//! proof message, a wallet grant's digest and id, and pings whose digests the
-//! contract computed and whose signatures it checked, each with a Control
-//! Plane's acknowledgement. singula-star's `internal/direct` is checked
-//! against the same file. `direct-right.json` is a real proof for the
-//! vectors' device key, and `direct-records.json` the right records
-//! singula-star's Go encodes from them.
+//! chain: key hashes, tag commitments and the tag permutation, two rights'
+//! proof messages, and pings whose digests the contract computed and whose
+//! signatures it checked, each with a Control Plane's acknowledgement.
+//! The network's Control Planes are checked against the same file.
+//! `direct-right.json` is a real proof for the vectors' device key, and
+//! `direct-records.json` the right record a Control Plane encodes from it.
 
 // The helpers below are part of the tests: a failed expectation in them is a
 // failed test, with its reason attached. `v` is the vectors, `c` a claim.
@@ -15,9 +14,8 @@
 
 use serde_json::Value;
 use singula::journal::{
-    Ack, AnonRight, JournalParams, Nullifier, Ping, PublicKey, Right, RightId, RightKey,
-    SignedPing, TagKey, Tags, WalletRight, right_message, right_scope, wallet_id,
-    wallet_key_digest,
+    Ack, JournalParams, Nullifier, Ping, PublicKey, Right, RightId, RightKey, SignedPing, TagKey,
+    Tags, right_message, right_scope,
 };
 use singula::{Address, Epoch, StarId, UnixTime};
 
@@ -29,12 +27,8 @@ fn vectors() -> Value {
 }
 
 fn params(v: &Value) -> JournalParams {
-    JournalParams::new(
-        v["chainId"].as_u64().expect("chain id"),
-        Address([0; 20]),
-        address(&v["protocol"]),
-    )
-    .with_domain(bytes(&v["domain"]))
+    JournalParams::new(v["chainId"].as_u64().expect("chain id"), Address([0; 20]))
+        .with_domain(bytes(&v["domain"]))
 }
 
 fn window(v: &Value) -> Epoch {
@@ -101,30 +95,15 @@ fn a_rights_message_binds_its_key_and_tag_key() {
     let key = device(&v, "device").public_key();
     let commit = TagKey::from_bytes(bytes(&v["tagKey"]["kr"])).commit();
     assert_eq!(right_message(w, &key, &commit), decimal(&r["message"]));
-}
 
-#[test]
-fn a_wallet_grant_is_the_contracts() {
-    let v = vectors();
-    let g = &v["wallet"];
-    let p = params(&v);
-    let token = number(&g["tokenId"]);
-    let slot = u32::try_from(number(&g["slot"])).expect("a u32 slot");
+    let r = &v["right2"];
     let key = device(&v, "device2").public_key();
-    let commit = TagKey::from_bytes(bytes(&g["kr"])).commit();
-    let not_after = Epoch(number(&g["notAfter"]));
-    assert_eq!(
-        wallet_key_digest(p, token, slot, &key, &commit, not_after),
-        bytes::<32>(&g["digest"])
-    );
-    assert_eq!(
-        wallet_id(p, token, slot, window(&v)),
-        RightId(bytes(&g["id"]))
-    );
+    let commit = TagKey::from_bytes(bytes(&r["kr"])).commit();
+    assert_eq!(right_message(w, &key, &commit), decimal(&r["message"]));
 }
 
 #[test]
-fn right_records_are_star_s() {
+fn a_right_record_is_star_s() {
     let v = vectors();
     let r: Value = serde_json::from_str(include_str!("data/direct-right.json")).expect("parses");
     let want: Value =
@@ -139,39 +118,23 @@ fn right_records_are_star_s() {
     for (p, v) in points.iter_mut().zip(r["proof"].as_array().expect("proof")) {
         *p = bytes(v);
     }
-    let anon: Right = AnonRight::new(
+    let right = Right::new(
         w,
         Nullifier(bytes(&r["nullifier"])),
         bytes(&r["root"]),
         key,
         commit,
         points,
-    )
-    .into();
-    assert_eq!(anon.encode(), raw(&want["anonRight"]));
-    assert_eq!(anon.id(params(&v)), RightId(bytes(&r["nullifier"])));
-
-    let g = &v["wallet"];
-    let grant = WalletRight::new(
-        Epoch(0),
-        number(&g["tokenId"]),
-        u32::try_from(number(&g["slot"])).expect("a u32 slot"),
-        device(&v, "device2").public_key(),
-        TagKey::from_bytes(bytes(&g["kr"])).commit(),
-        Epoch(number(&g["notAfter"])),
-        bytes(&g["sig"]),
     );
-    let wallet: Right = grant.for_window(w).into();
-    assert_eq!(wallet.encode(), raw(&want["walletRight"]));
-    assert_eq!(wallet.id(params(&v)), RightId(bytes(&g["id"])));
-    assert_eq!(wallet.tag_commit(), grant.tag_commit);
+    assert_eq!(right.encode(), raw(&want["right"]));
+    assert_eq!(right.id(), RightId(bytes(&r["nullifier"])));
 }
 
 /// Claim `c`'s ping, built and signed as a client builds and signs it.
 fn signed_ping(v: &Value, c: &Value) -> SignedPing {
-    let wallet = c["id"] == v["wallet"]["id"];
-    let (kr, key) = if wallet {
-        (&v["wallet"]["kr"], device(v, "device2"))
+    let second = c["id"] == v["right2"]["nullifier"];
+    let (kr, key) = if second {
+        (&v["right2"]["kr"], device(v, "device2"))
     } else {
         (&v["tagKey"]["kr"], device(v, "device"))
     };
@@ -199,7 +162,7 @@ fn pings_are_the_contracts_byte_for_byte() {
     let v = vectors();
     let p = params(&v);
     let claims = v["claims"].as_array().expect("claims");
-    assert!(claims.len() >= 4, "anonymous and wallet claims");
+    assert!(claims.len() >= 4, "claims of both rights");
     for c in claims {
         let signed = signed_ping(&v, c);
         let ping = &signed.ping;

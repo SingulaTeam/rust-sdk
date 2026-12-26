@@ -5,7 +5,7 @@ pub struct VlessCredentials {
     /// VLESS UUID
     #[prost(string, tag = "1")]
     pub uuid: ::prost::alloc::string::String,
-    /// Node address (IP or domain)
+    /// Where the node is reached: a public IPv4 address, never a name
     #[prost(string, tag = "2")]
     pub address: ::prost::alloc::string::String,
     /// Node port (legacy, equals endpoint_port when sni_pool is set)

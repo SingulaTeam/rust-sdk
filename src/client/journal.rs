@@ -1,9 +1,13 @@
 //! A session on a right, kept by pings.
 //!
 //! A ping carries the tags of the session's five-minute blocks so far, and
-//! goes only to the session's own Control Plane ([`ping`]).
+//! goes only to the session's own Control Plane ([`ping`]). A client that is
+//! done with a session says so there ([`end_session`]).
 //!
 //! [`ping`]: ControlPlaneClient::ping
+//! [`end_session`]: ControlPlaneClient::end_session
+
+use std::time::Duration;
 
 use super::call::{Conversation, Step, exchange, request_id};
 use super::proto::client::client_message::Message as Outbound;
@@ -12,7 +16,19 @@ use super::proto::client::{self as wire, LedgerSessionState};
 use super::{ClientError, ControlPlaneClient};
 use crate::chain::{Chain, Role, Rpc};
 use crate::id::{Address, SessionId, StarId, UnixTime};
-use crate::journal::{Ack, CloseReason, JournalParams, Right, SessionStatus, SignedPing, TagKey};
+use crate::journal::{
+    Ack, CloseReason, JournalParams, Right, RightKey, SessionStatus, SignedPing, TagKey,
+};
+
+/// How often the end of a session is sent before giving up on its Control
+/// Plane, which finds the session gone by itself a minute later.
+const END_TRIES: u32 = 3;
+
+/// How long one try may take, and the pause before the next: a tunnel that
+/// has just gone takes the connection through it along, and the next try
+/// opens another.
+const END_TIMEOUT: Duration = Duration::from_secs(5);
+const END_PAUSE: Duration = Duration::from_millis(500);
 
 /// A ping, with what travels beside it to the session's Control Plane and
 /// never reaches the chain.
@@ -65,10 +81,9 @@ impl PingRequest {
 
 impl ControlPlaneClient {
     /// Sends `ping` of a session to its Control Plane — the only one that
-    /// takes it — and returns the acknowledgement
-    /// of the blocks it completed: those the Control Plane held the
-    /// session's pings over whole. `None` when it completed none, which is
-    /// most pings.
+    /// takes it — and returns the acknowledgement of the blocks it
+    /// completed: those that are over and had a ping of the session in them.
+    /// `None` when it completed none, which is most pings.
     ///
     /// # Errors
     ///
@@ -130,6 +145,72 @@ impl ControlPlaneClient {
         }
         check_signer(chain, ack.cp, ack.signer(params)).await?;
         Ok(Some(ack))
+    }
+
+    /// Ends session `id` at its Control Plane, signed by `key`, the key of
+    /// the right it pings under: its node stops serving it, and its right is
+    /// free for another session at every Control Plane. Ending a session that
+    /// is over already does nothing.
+    ///
+    /// Without this a session ends a minute after its last ping, and holds
+    /// its right until then.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Refused`] if the Control Plane does not take
+    /// the signature, and any error of the call.
+    pub async fn end_session(
+        &self,
+        params: JournalParams,
+        key: &RightKey,
+        id: &SessionId,
+    ) -> Result<(), ClientError> {
+        let request = request_id();
+        let message = Outbound::LedgerSessionEnd(wire::LedgerSessionEnd {
+            request_id: request.to_string(),
+            session_uuid: id.to_string(),
+            signature: key.sign_end(params, id, self.star).to_vec(),
+        });
+        let answer = exchange(
+            self,
+            Conversation {
+                auth: None,
+                request: Some(&request),
+                messages: vec![message],
+            },
+            |m| match m {
+                Inbound::LedgerSessionEndResult(r) if r.request_id == request.as_str() => {
+                    Step::Done(Ok(r))
+                }
+                _ => Step::Skip,
+            },
+        )
+        .await?;
+        if answer.error.is_empty() {
+            Ok(())
+        } else {
+            Err(ClientError::Refused {
+                code: 0,
+                message: answer.error,
+            })
+        }
+    }
+
+    /// [`end_session`](Self::end_session), tried again while the Control
+    /// Plane does not answer, for a few seconds. A session it could not end
+    /// is closed for its silence.
+    pub(super) async fn end_or_leave(&self, params: JournalParams, key: &RightKey, id: &SessionId) {
+        let cp = self.clone().with_timeout(self.timeout.min(END_TIMEOUT));
+        for left in (0..END_TRIES).rev() {
+            match cp.end_session(params, key, id).await {
+                Err(ClientError::Transport { .. } | ClientError::Timeout | ClientError::Closed)
+                    if left > 0 =>
+                {
+                    tokio::time::sleep(END_PAUSE).await;
+                }
+                _ => return,
+            }
+        }
     }
 
     /// What this Control Plane knows of session `id`: open, or closed and

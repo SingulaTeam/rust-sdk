@@ -21,7 +21,8 @@ use crate::session::Credentials;
 pub struct TunnelSettings {
     /// The VLESS user id.
     pub uuid: String,
-    /// The node's address, an IP or a host name.
+    /// The node's public IPv4 address. A node never sends a name: looking one up
+    /// outside the tunnel would tell the local network where the client goes.
     pub address: String,
     /// The port of the REALITY inbound for the chosen [`cover`](Self::cover).
     pub port: u16,

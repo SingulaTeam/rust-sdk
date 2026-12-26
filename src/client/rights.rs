@@ -1,16 +1,12 @@
 //! A slot's right for a window.
 //!
-//! An anonymous slot proves its right against the subscriber tree, whose
-//! leaves carry each slot's term: a slot is good for a window when one of
-//! the leaves its identity has, in any of the wallet's Orbits, covers the
-//! window's end. The tree is kept in the store, every level of it, and
+//! A slot proves its right against the subscriber tree, whose leaves carry
+//! each slot's term: a slot is good for a window when one of the leaves its
+//! identity has, in any of the wallet's Orbits, covers the window's end. The
+//! tree is kept in the store, every level of it, and
 //! grown only by the leaves added since, and only when the slot's own leaf
 //! is not in it yet: any root the registry held proves the windows its
 //! leaves cover.
-//!
-//! A wallet slot — one its Orbit never gave an identity — shows a grant the
-//! Orbit's owner signs once for a key on this device, good up to the end of
-//! the Orbit's term.
 //!
 //! A right is proved with the proving key the chain names for its window.
 //! The crate carries the one the network launched with; another is taken
@@ -23,14 +19,14 @@ use std::time::Duration;
 
 use super::ClientError;
 use super::connect::Singula;
-use super::records::{KeptGrant, Records};
+use super::records::Records;
 use super::relay::MAX_SLOTS;
 use super::slots::{Slot, SlotKey};
 use super::store::Store;
-use super::wallet::{TypedData, Wallet, sign_typed_data_checked};
-use crate::chain::{ChainError, DirectSettlement, Registration, Rpc, Subscription};
+use super::wallet::Wallet;
+use crate::chain::{ChainError, DirectSettlement, Registration, Rpc};
 use crate::id::{Address, Epoch};
-use crate::journal::{Right, RightKey, TagKey, WalletRight};
+use crate::journal::{Right, RightKey, TagKey};
 use crate::zk::{Claim, FieldElement, Group, Identity, Prover, Term};
 
 /// Where a proving key the crate does not carry is downloaded from, unless
@@ -45,9 +41,6 @@ const MAX_PROVING_KEY: usize = 64 << 20;
 /// How long a proving key may take to download, on a slow phone network.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// A window's length in seconds.
-const WINDOW: i64 = 86_400;
-
 /// What making rights keeps between calls.
 #[derive(Default)]
 pub(super) struct Rights {
@@ -55,12 +48,10 @@ pub(super) struct Rights {
     tree: Option<(Address, Arc<Group>)>,
     /// Provers, by the hash of their key.
     provers: HashMap<[u8; 32], Arc<Prover>>,
-    /// Wallets' Orbits and the leaves they added, as read for a window.
+    /// The leaves wallets' Orbits added, as read for a window.
     holdings: HashMap<Address, Arc<Holdings>>,
     /// Rights made, by slot and window.
     days: HashMap<(SlotKey, Epoch), Day>,
-    /// Wallet slots' grants, by Orbit and slot.
-    grants: HashMap<(u64, u32), Grant>,
 }
 
 #[cfg(test)]
@@ -71,11 +62,10 @@ impl Rights {
     }
 }
 
-/// A wallet's Orbits, and the leaves each added to the tree.
+/// The leaves a wallet's Orbits added to the tree.
 struct Holdings {
     window: Epoch,
-    subscriptions: Vec<Subscription>,
-    registrations: Vec<(u64, Vec<Registration>)>,
+    registrations: Vec<Registration>,
 }
 
 impl Holdings {
@@ -85,27 +75,10 @@ impl Holdings {
         let commitment = commitment.to_be_bytes();
         self.registrations
             .iter()
-            .flat_map(|(_, leaves)| leaves)
             .filter(|r| r.commitment == commitment)
             .map(Registration::term)
             .find(|t| t.covers(window_end))
     }
-
-    /// How many of Orbit `token`'s slots have an identity: the first ones.
-    fn registered(&self, token: u64) -> usize {
-        self.registrations
-            .iter()
-            .find(|(t, _)| *t == token)
-            .map_or(0, |(_, leaves)| leaves.len())
-    }
-}
-
-/// A wallet slot's grant, ready to show for any window up to its end.
-#[derive(Clone)]
-struct Grant {
-    key: Arc<RightKey>,
-    right: WalletRight,
-    tag_key: TagKey,
 }
 
 /// A slot's right for one window, with its keys.
@@ -147,7 +120,7 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
     ///
     /// Returns [`ClientError::NotRegistered`] if there are none, and any
     /// error deriving the identity or reading the chain.
-    pub(super) async fn anon_slots<W: Wallet>(
+    pub(super) async fn usable_slots<W: Wallet>(
         &self,
         wallet: &W,
         settlement: &DirectSettlement,
@@ -166,8 +139,8 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
                     .term_of(identity.commitment(), window_end)
                     .is_some()
             })
-            .map(|(slot, identity)| Slot::Anon {
-                slot,
+            .map(|(number, identity)| Slot {
+                number,
                 identity,
                 owner: wallet.address(),
             })
@@ -178,154 +151,15 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         Ok(slots)
     }
 
-    /// The slots of `wallet`'s Orbits that take grants on `window`: those
-    /// past the ones with an identity, of Orbits that last the window.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::NoWalletSlot`] if there are none, and any
-    /// error reading the chain.
-    pub(super) async fn wallet_slots<W: Wallet>(
-        &self,
-        wallet: &W,
-        settlement: &DirectSettlement,
-        window: Epoch,
-    ) -> Result<Vec<Slot>, ClientError> {
-        let (start, _) = self.bounds(window)?;
-        let mut rights = self.inner.rights.lock().await;
-        let holdings = self
-            .holdings(&mut rights, settlement, wallet.address(), window)
-            .await?;
-        let mut slots = Vec::new();
-        for s in &holdings.subscriptions {
-            let Some(expires_at) = s.expires_at.filter(|e| e.0 >= start.0 + WINDOW) else {
-                continue;
-            };
-            let registered = u32::try_from(holdings.registered(s.token.0)).unwrap_or(u32::MAX);
-            slots.extend((registered..u32::from(s.slots)).map(|slot| Slot::Wallet {
-                token: s.token.0,
-                slot,
-                expires_at,
-            }));
-        }
-        if slots.is_empty() {
-            return Err(ClientError::NoWalletSlot);
-        }
-        Ok(slots)
-    }
-
-    /// Makes sure wallet slot `slot` has a grant that reaches `window`: the
-    /// one kept, or — when none is kept, or it ends before `window` — one
-    /// the wallet signs now, up to the end of the Orbit's term. Anonymous
-    /// slots need none.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Wallet`] if the wallet does not sign, and any
-    /// error deriving the identity or of the store.
-    pub(super) async fn wallet_grant<W: Wallet>(
-        &self,
-        wallet: &W,
-        slot: &Slot,
-        window: Epoch,
-    ) -> Result<(), ClientError> {
-        let Slot::Wallet {
-            token,
-            slot: n,
-            expires_at,
-        } = *slot
-        else {
-            return Ok(());
-        };
-        if self
-            .inner
-            .rights
-            .lock()
-            .await
-            .grants
-            .get(&(token, n))
-            .is_some_and(|g| g.right.not_after >= window)
-        {
-            return Ok(());
-        }
-        let params = self.inner.chain.journal_params()?;
-        let chain_id = params.chain_id;
-        let records = Records(&self.inner.store);
-        // The tag key is the slot's for good: every grant of it shares one.
-        let identity = slot_identity(
-            &self.identity(wallet).await?,
-            u8::try_from(n).map_err(|_| ClientError::NoWalletSlot)?,
-        );
-        let tag_key = identity.grant_tag_key(params, token, n);
-        let kept = records
-            .wallet_grant(chain_id, wallet.address(), token, n)
-            .await?;
-        let kept = match kept {
-            Some(k) if k.not_after >= window => k,
-            old => {
-                // A grant reaches the window the Orbit's term ends in; no
-                // later window is paid for the Orbit anyway.
-                let not_after = self
-                    .inner
-                    .chain
-                    .deployment()
-                    .clock
-                    .epoch_at(expires_at)
-                    .unwrap_or(window)
-                    .max(window);
-                let key = old.map_or_else(RightKey::generate, |k| k.key);
-                let data = TypedData::wallet_grant(
-                    params,
-                    token,
-                    n,
-                    &key.public_key(),
-                    &tag_key.commit(),
-                    not_after,
-                );
-                let signature = sign_typed_data_checked(wallet, &data).await?.0;
-                let fresh = KeptGrant {
-                    key,
-                    not_after,
-                    signature,
-                };
-                records
-                    .keep_wallet_grant(chain_id, wallet.address(), token, n, &fresh)
-                    .await?;
-                fresh
-            }
-        };
-        let right = WalletRight::new(
-            window,
-            token,
-            n,
-            kept.key.public_key(),
-            tag_key.commit(),
-            kept.not_after,
-            kept.signature,
-        );
-        self.inner.rights.lock().await.grants.insert(
-            (token, n),
-            Grant {
-                key: Arc::new(kept.key),
-                right,
-                tag_key,
-            },
-        );
-        Ok(())
-    }
-
     /// The right of `slot` for `window`: the one made before, or a new one.
     ///
-    /// An anonymous slot is proved against the subscriber tree with a term
-    /// of its own that covers the window; a wallet slot shows the grant
-    /// [`wallet_grant`](Self::wallet_grant) made for it.
+    /// It is proved against the subscriber tree with a term of the slot's own
+    /// that covers the window.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::NotRegistered`] if an anonymous slot has no
-    /// leaf that covers the window, [`ClientError::NoWalletSlot`] if a
-    /// wallet slot has no grant that reaches the window or its Orbit ends
-    /// before the window does, [`ClientError::Mismatch`] if the window has
+    /// Returns [`ClientError::NotRegistered`] if the slot has no leaf that
+    /// covers the window, [`ClientError::Mismatch`] if the window has
     /// not begun on chain yet, [`ClientError::ProvingKey`] if the window's
     /// proving key cannot be had, and any error reading the chain or
     /// proving.
@@ -341,54 +175,27 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
             return Ok(day.clone());
         }
         let params = self.inner.chain.journal_params()?;
-        let day = match slot {
-            Slot::Anon {
-                identity, owner, ..
-            } => {
-                let window_end = self.window_end(settlement, window).await?;
-                let holdings = self.holdings(state, settlement, *owner, window).await?;
-                let term = holdings
-                    .term_of(identity.commitment(), window_end)
-                    .ok_or(ClientError::NotRegistered)?;
-                let tree = self
-                    .tree(state, settlement, term.leaf(identity.commitment()))
-                    .await?;
-                let prover = self.prover(state, settlement, window).await?;
-                let key = identity.right_key(params, window);
-                let tag_key = identity.tag_key(params, window);
-                let claim = Claim::new(window, window_end, key.public_key(), tag_key.commit());
-                let identity = Arc::clone(identity);
-                let right = tokio::task::spawn_blocking(move || {
-                    prover.prove(&identity, term, &tree, &claim)
-                })
+        let window_end = self.window_end(settlement, window).await?;
+        let holdings = self.holdings(state, settlement, slot.owner, window).await?;
+        let term = holdings
+            .term_of(slot.identity.commitment(), window_end)
+            .ok_or(ClientError::NotRegistered)?;
+        let tree = self
+            .tree(state, settlement, term.leaf(slot.identity.commitment()))
+            .await?;
+        let prover = self.prover(state, settlement, window).await?;
+        let key = slot.identity.right_key(params, window);
+        let tag_key = slot.identity.tag_key(params, window);
+        let claim = Claim::new(window, window_end, key.public_key(), tag_key.commit());
+        let identity = Arc::clone(&slot.identity);
+        let right =
+            tokio::task::spawn_blocking(move || prover.prove(&identity, term, &tree, &claim))
                 .await
                 .map_err(|_| ClientError::Malformed("the prover stopped"))??;
-                Day {
-                    right: right.into(),
-                    key: Arc::new(key),
-                    tag_key,
-                }
-            }
-            Slot::Wallet {
-                token,
-                slot: n,
-                expires_at,
-            } => {
-                let (start, _) = self.bounds(window)?;
-                let grant = state
-                    .grants
-                    .get(&(*token, *n))
-                    .filter(|g| g.right.not_after >= window)
-                    .ok_or(ClientError::NoWalletSlot)?;
-                if expires_at.0 < start.0 + WINDOW {
-                    return Err(ClientError::NoWalletSlot);
-                }
-                Day {
-                    right: grant.right.for_window(window).into(),
-                    key: Arc::clone(&grant.key),
-                    tag_key: grant.tag_key.clone(),
-                }
-            }
+        let day = Day {
+            right,
+            key: Arc::new(key),
+            tag_key,
         };
         state.days.retain(|(_, w), _| *w >= window);
         state.days.insert((slot.key(), window), day.clone());
@@ -410,7 +217,7 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
             ))
     }
 
-    /// `owner`'s Orbits and the leaves they added, read once a window.
+    /// The leaves `owner`'s Orbits added, read once a window.
     async fn holdings(
         &self,
         state: &mut Rights,
@@ -425,11 +232,10 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         let subscriptions = chain.subscriptions(owner).await?;
         let mut registrations = Vec::new();
         for s in subscriptions.iter().filter(|s| s.starts_at.is_some()) {
-            registrations.push((s.token.0, chain.registrations(settlement, s.token).await?));
+            registrations.extend(chain.registrations(settlement, s.token).await?);
         }
         let holdings = Arc::new(Holdings {
             window,
-            subscriptions,
             registrations,
         });
         state.holdings.insert(owner, Arc::clone(&holdings));

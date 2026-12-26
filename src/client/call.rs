@@ -13,7 +13,7 @@ use rand_core::{OsRng, RngCore as _};
 
 use super::proto::client::client_service_client::ClientServiceClient;
 use super::proto::client::control_plane_message::Message as Inbound;
-use super::proto::client::{ClientMessage, client_message::Message as Outbound};
+use super::proto::client::{ClientMessage, ErrorCode, client_message::Message as Outbound};
 use super::{ClientError, ControlPlaneClient};
 use crate::id::RequestId;
 
@@ -117,17 +117,19 @@ pub(super) async fn dialogue<T>(
                     if request
                         .is_none_or(|r| e.request_id.is_empty() || e.request_id == r.as_str()) =>
                 {
-                    if e.code == NOT_ADMITTING {
-                        return Err(ClientError::NotAdmitting);
-                    }
-                    return Err(ClientError::Refused {
-                        code: e.code,
-                        message: e.message,
+                    return Err(match ErrorCode::try_from(e.code) {
+                        Ok(ErrorCode::NotAdmitting) => ClientError::NotAdmitting,
+                        Ok(ErrorCode::RightInUse) => ClientError::RightInUse,
+                        Ok(ErrorCode::RateLimited) => ClientError::RateLimited,
+                        _ => ClientError::Refused {
+                            code: e.code,
+                            message: e.message,
+                        },
                     });
                 }
                 Some(Inbound::AuthResult(a)) if !a.success => {
                     return Err(ClientError::Refused {
-                        code: AUTH_FAILED,
+                        code: ErrorCode::AuthFailed.into(),
                         message: a.error_message,
                     });
                 }
@@ -148,12 +150,6 @@ pub(super) async fn dialogue<T>(
         .await
         .map_err(|_| ClientError::Timeout)?
 }
-
-/// `ErrorCode.ERROR_CODE_AUTH_FAILED`.
-const AUTH_FAILED: i32 = 1;
-
-/// `ErrorCode.ERROR_CODE_NOT_ADMITTING`.
-const NOT_ADMITTING: i32 = super::proto::client::ErrorCode::NotAdmitting as i32;
 
 /// A fresh, unguessable request id.
 pub(super) fn request_id() -> RequestId {

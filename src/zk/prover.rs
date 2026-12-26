@@ -7,7 +7,7 @@ use super::field::{FieldElement, poseidon3};
 use super::group::Group;
 use super::identity::Identity;
 use crate::id::Epoch;
-use crate::journal::{AnonRight, Nullifier, PublicKey, right_message, right_scope};
+use crate::journal::{Nullifier, PublicKey, Right, right_message, right_scope};
 
 /// The proving key the network launched with, from the setup whose
 /// verifying key the first `SingulaRightVerifier` holds.
@@ -107,7 +107,7 @@ impl Claim {
 /// # use singula::zk::{Claim, Group, Identity, Prover, Term};
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// # let (signature, leaves, window_end) = (String::new(), Vec::new(), 0);
-/// # let params = JournalParams::new(421_614, Address([1; 20]), Address([2; 20]));
+/// # let params = JournalParams::new(421_614, Address([1; 20]));
 /// let prover = Prover::new()?;
 /// let identity = Identity::from_signature(&signature);
 /// let term = Term { start: 1_000, end: 2_592_000 };
@@ -192,7 +192,7 @@ impl Prover {
         term: Term,
         group: &Group,
         claim: &Claim,
-    ) -> Result<AnonRight, ProveError> {
+    ) -> Result<Right, ProveError> {
         if !term.covers(claim.window_end) {
             return Err(ProveError::OutsideTerm);
         }
@@ -232,7 +232,7 @@ impl Prover {
             .get(1)
             .map(|n| FieldElement(*n).to_be_bytes())
             .ok_or(ProveError::SelfCheck)?;
-        Ok(AnonRight::new(
+        Ok(Right::new(
             claim.window,
             Nullifier(nullifier),
             root.to_be_bytes(),

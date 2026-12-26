@@ -18,7 +18,7 @@ use crate::chain::contracts::{
 use crate::chain::testing::{JOURNAL_SETTLEMENT, MockRpc};
 use crate::chain::{Chain, Network, Payment, TokenId, TxHash, fee_ceiling};
 use crate::id::{Address, Epoch};
-use crate::journal::{AnonRight, JournalParams, Nullifier, Right, RightKey, TagKey};
+use crate::journal::{JournalParams, Nullifier, Right, RightKey, TagKey};
 use crate::zk::Identity;
 
 /// The gas fee `GasStation` quotes in these tests, whatever the operation.
@@ -272,19 +272,15 @@ fn answer_the_control_planes(rpc: &mut MockRpc, cp: &MockCp) {
 
 /// The journal's parameters on the test chain.
 fn params() -> JournalParams {
-    JournalParams::new(
-        testing::CHAIN_ID,
-        crate::chain::testing::JOURNAL_SETTLEMENT,
-        Network::ARBITRUM_SEPOLIA.directory,
-    )
+    JournalParams::new(testing::CHAIN_ID, crate::chain::testing::JOURNAL_SETTLEMENT)
 }
 
-/// An anonymous right for window `w`, with its keys. The test Control
+/// A right for window `w`, with its keys. The test Control
 /// Plane checks the keys' signatures and tags, not the proof.
 fn right_for(nullifier: u8, w: u64) -> (Right, Arc<RightKey>, TagKey) {
     let key = RightKey::derive(&[nullifier; 32], params(), Epoch(w));
     let tag_key = TagKey::for_window(&[nullifier; 32], params(), Epoch(w));
-    let right = AnonRight::new(
+    let right = Right::new(
         Epoch(w),
         Nullifier([nullifier; 32]),
         [0; 32],
@@ -292,10 +288,10 @@ fn right_for(nullifier: u8, w: u64) -> (Right, Arc<RightKey>, TagKey) {
         tag_key.commit(),
         [[0; 32]; 8],
     );
-    (right.into(), Arc::new(key), tag_key)
+    (right, Arc::new(key), tag_key)
 }
 
-/// An anonymous right of today, with its keys.
+/// A right of today, with its keys.
 fn right(nullifier: u8) -> (Right, Arc<RightKey>, TagKey) {
     right_for(nullifier, window())
 }
@@ -567,8 +563,8 @@ mod session {
     use std::sync::Arc;
 
     use super::*;
-    use crate::client::PingRequest;
     use crate::client::testing::{Acks, ManualTime, window_start};
+    use crate::client::{PingRequest, TimeSource as _};
     use crate::id::{SessionId, StarId, UnixTime};
     use crate::journal::{BLOCK_SECONDS, CloseReason, Ping, SessionStatus};
 
@@ -609,8 +605,8 @@ mod session {
         time: i64,
     ) -> PingRequest {
         let ping = Ping::new(
-            right.window(),
-            right.id(params()),
+            right.window,
+            right.id(),
             NODE,
             cp,
             tag_key.tags(blocks).expect("in the window"),
@@ -655,7 +651,58 @@ mod session {
     }
 
     #[tokio::test]
-    async fn a_whole_block_is_acknowledged_by_its_control_planes_signer() {
+    async fn a_right_carries_one_session_until_its_client_ends_it() {
+        let wallet = LocalWallet::random().address();
+        let (mock, cp, chain) = setup(wallet).await;
+        let (session, right, key, tag_key, time) = opened(&mock, &cp, &chain).await;
+        let open = || {
+            let request = SessionRequest::on_right(right.clone(), Arc::clone(&key), params());
+            cp.open_session(&chain, request)
+        };
+        let second = open().await;
+        assert!(matches!(second, Err(ClientError::RightInUse)), "{second:?}");
+
+        // Another key ends nothing.
+        let (_, strangers, _) = right_for(9, window());
+        let refused = cp.end_session(params(), &strangers, &session).await;
+        assert!(
+            matches!(refused, Err(ClientError::Refused { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(
+            cp.session_status(&session).await.expect("answers"),
+            SessionStatus::Open
+        );
+
+        cp.end_session(params(), &key, &session)
+            .await
+            .expect("ends");
+        assert_eq!(
+            cp.session_status(&session).await.expect("answers"),
+            SessionStatus::Closed(CloseReason::ClientEnded)
+        );
+        cp.end_session(params(), &key, &session)
+            .await
+            .expect("is over already");
+        let late = ping((&right, &key, &tag_key), &session, CP, 3..=3, time.now().0)
+            .with_tag_key(tag_key.clone());
+        let late = cp.ping(&chain, params(), &late).await;
+        assert!(matches!(late, Err(ClientError::Refused { .. })), "{late:?}");
+
+        open().await.expect("the right is free");
+        mock.state().ledger.openings_allowed = false;
+        let (right, key, _) = right_for(8, window());
+        let limited = cp
+            .open_session(&chain, SessionRequest::on_right(right, key, params()))
+            .await;
+        assert!(
+            matches!(limited, Err(ClientError::RateLimited)),
+            "{limited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_block_is_acknowledged_by_its_control_planes_signer() {
         let wallet = LocalWallet::random().address();
         let (mock, cp, chain) = setup(wallet).await;
         let (session, right, key, tag_key, time) = opened(&mock, &cp, &chain).await;
@@ -677,7 +724,7 @@ mod session {
         assert!(ack.acknowledges(&second.ping.ping));
         assert_eq!((ack.cp, ack.acked.len()), (CP, 1));
 
-        // Refused, or answered with a lie, the next whole block is no
+        // Refused, or answered with a lie, the next block is no
         // acknowledgement.
         time.set(UnixTime(at(5, 10)));
         mock.state().ledger.acks = Acks::Refused;

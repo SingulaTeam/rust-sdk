@@ -4,8 +4,9 @@ use std::fmt;
 
 /// Why the network closed a session on a right.
 ///
-/// A Control Plane closes one whose pings stopped; a node closes one its
-/// Control Plane told it to, one it got no new acknowledged receipt for, one
+/// A Control Plane closes one its client ended, one whose pings stopped, and
+/// one whose right has an earlier session; a node closes one its Control
+/// Plane told it to, one it got no new acknowledged receipt for, one
 /// whose credentials it saw used from more places than the network allows,
 /// or one that kept over the network's sustained rate for too long. Every
 /// Control Plane learns the reason, so a client whose tunnel dropped can ask
@@ -13,8 +14,13 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CloseReason {
-    /// No ping was recorded for too long.
+    /// No ping came for a minute.
     NoPings,
+    /// The client ended it.
+    ClientEnded,
+    /// The right has an earlier session, opened by another device: a right
+    /// carries one at a time.
+    RightInUse,
     /// The day's right ended and no new one came.
     RightEnded,
     /// The node got no new acknowledged receipt for the session for too
@@ -42,6 +48,8 @@ impl CloseReason {
     pub fn from_wire(name: &str) -> Self {
         match name {
             "no_pings" => Self::NoPings,
+            "client_ended" => Self::ClientEnded,
+            "right_in_use" => Self::RightInUse,
             "right_ended" => Self::RightEnded,
             "node_not_growing" => Self::NodeNotGrowing,
             "shared_credentials" => Self::SharedCredentials,
@@ -57,6 +65,8 @@ impl CloseReason {
     pub fn as_wire(&self) -> &str {
         match self {
             Self::NoPings => "no_pings",
+            Self::ClientEnded => "client_ended",
+            Self::RightInUse => "right_in_use",
             Self::RightEnded => "right_ended",
             Self::NodeNotGrowing => "node_not_growing",
             Self::SharedCredentials => "shared_credentials",
@@ -72,7 +82,9 @@ impl fmt::Display for CloseReason {
     /// A plain description, for logs; applications show their own text.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::NoPings => "no ping was recorded for too long",
+            Self::NoPings => "no ping came for too long",
+            Self::ClientEnded => "the client ended the session",
+            Self::RightInUse => "the right has an earlier session on another device",
             Self::RightEnded => "the day's right ended",
             Self::NodeNotGrowing => "the node got no acknowledged receipt for too long",
             Self::SharedCredentials => "the session's credentials were used from too many places",
@@ -104,6 +116,8 @@ mod tests {
     fn every_known_reason_round_trips() {
         for name in [
             "no_pings",
+            "client_ended",
+            "right_in_use",
             "right_ended",
             "node_not_growing",
             "shared_credentials",

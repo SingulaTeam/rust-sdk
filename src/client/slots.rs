@@ -1,63 +1,48 @@
 //! The slots a session can take, and which of them are taken.
 //!
-//! Each of a subscription's slots carries one session at a time. A slot
-//! with an identity in the subscriber tree is anonymous; one without is its
-//! Orbit owner's, and shows a grant the wallet signed. This client never
-//! opens two sessions on one slot, and tries last the slots another device
-//! was found on today.
+//! Each of a subscription's slots carries one session at a time. This client
+//! never opens two sessions on one slot, waits for a slot whose session it is
+//! ending, and tries last the slots another device was found on today.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rand_core::{OsRng, RngCore as _};
+use tokio::sync::Notify;
 
-use super::ClientError;
 use super::connect::Singula;
 use super::store::Store;
 use crate::chain::Rpc;
 use crate::id::{Address, Epoch, UnixTime};
 use crate::zk::Identity;
 
-/// One of the slots a session can take.
+/// One of the slots a session can take: one with an identity in the
+/// subscriber tree, which its rights are proved with.
 #[derive(Debug, Clone)]
-pub(super) enum Slot {
-    /// A slot with an identity: its rights are proved anonymously.
-    Anon {
-        /// Its number in the wallet's identities.
-        slot: u8,
-        /// Its identity.
-        identity: Arc<Identity>,
-        /// The wallet whose Orbits registered it, where its terms are read
-        /// from.
-        owner: Address,
-    },
-    /// A slot without one: its rights are granted by the Orbit's owner.
-    Wallet {
-        /// The Orbit.
-        token: u64,
-        /// The slot of the Orbit.
-        slot: u32,
-        /// When the Orbit's term ends.
-        expires_at: UnixTime,
-    },
+pub(super) struct Slot {
+    /// Its number in the wallet's identities.
+    pub(super) number: u8,
+    /// Its identity.
+    pub(super) identity: Arc<Identity>,
+    /// The wallet whose Orbits registered it, where its terms are read from.
+    pub(super) owner: Address,
 }
 
-/// What names a slot, for holding it and remembering it busy.
+/// What names a slot, for holding it, remembering it busy and keeping its
+/// rights: its wallet and its number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum SlotKey {
-    Anon(u8),
-    Wallet { token: u64, slot: u32 },
+pub(super) struct SlotKey {
+    owner: Address,
+    number: u8,
 }
 
 impl Slot {
     pub(super) fn key(&self) -> SlotKey {
-        match self {
-            Self::Anon { slot, .. } => SlotKey::Anon(*slot),
-            Self::Wallet { token, slot, .. } => SlotKey::Wallet {
-                token: *token,
-                slot: *slot,
-            },
+        SlotKey {
+            owner: self.owner,
+            number: self.number,
         }
     }
 }
@@ -70,7 +55,32 @@ pub(super) struct Slots {
     /// Slots carrying one of this client's sessions, or about to: a slot
     /// holds one session at a time. Shared, so a [`SlotLease`] can give its
     /// slot back when dropped.
-    held: Arc<Mutex<HashSet<SlotKey>>>,
+    held: Arc<Held>,
+}
+
+/// The slots held, each with whether its session is ending.
+#[derive(Debug, Default)]
+struct Held {
+    slots: Mutex<HashMap<SlotKey, Closing>>,
+    /// Told whenever a slot is given back.
+    freed: Notify,
+}
+
+/// Whether the session that holds a slot is ending, so that the slot is about
+/// to be free. Shared by the session's connection, its background task and
+/// its [`SlotLease`].
+#[derive(Debug, Clone, Default)]
+pub(super) struct Closing(Arc<AtomicBool>);
+
+impl Closing {
+    /// The session is ending.
+    pub(super) fn begin(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn begun(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// A slot taken for one session. Dropping it gives the slot back — when
@@ -78,34 +88,41 @@ pub(super) struct Slots {
 #[derive(Debug)]
 pub(super) struct SlotLease {
     slot: SlotKey,
-    held: Arc<Mutex<HashSet<SlotKey>>>,
+    closing: Closing,
+    /// Whether it still holds the slot: given back, another may.
+    held_still: bool,
+    held: Arc<Held>,
 }
 
 impl SlotLease {
     pub(super) fn slot(&self) -> SlotKey {
         self.slot
     }
+
+    pub(super) fn closing(&self) -> &Closing {
+        &self.closing
+    }
+
+    /// Gives the slot back before the lease is dropped.
+    pub(super) fn give_back(&mut self) {
+        if std::mem::take(&mut self.held_still) {
+            self.held
+                .slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.slot);
+            self.held.freed.notify_waiters();
+        }
+    }
 }
 
 impl Drop for SlotLease {
     fn drop(&mut self) {
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.slot);
+        self.give_back();
     }
 }
 
 impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
-    /// The window `[start, end)` of `window`.
-    pub(super) fn bounds(&self, window: Epoch) -> Result<(UnixTime, UnixTime), ClientError> {
-        let clock = self.inner.chain.deployment().clock;
-        clock
-            .epoch_start(window)
-            .zip(clock.epoch_start(Epoch(window.0.saturating_add(1))))
-            .ok_or(ClientError::Mismatch("the day is past the end of time"))
-    }
-
     /// The window a ping made at `now` belongs to: the window `now` falls
     /// in, `margin` ago.
     pub(super) fn window_at(&self, now: UnixTime, margin: Duration) -> Option<Epoch> {
@@ -131,31 +148,41 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
     /// Takes one of `slots` for a new session on `window`: one that carries
     /// none of this client's sessions and is not in `tried`, preferring
     /// those no other device was found on today, at random among equals so
-    /// devices starting at once rarely pick the same. The slot stays taken
+    /// devices starting at once rarely pick the same. When only slots whose
+    /// sessions are ending are left, it waits for one. The slot stays taken
     /// while the returned [`SlotLease`] lives.
     ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::NoFreeSlot`] if every slot carries one of this
-    /// client's sessions, and `exhausted` if every free one has been tried.
-    pub(super) fn take_slot(
+    /// Returns `None` if every slot has been tried or carries a session that
+    /// goes on.
+    pub(super) async fn take_slot(
         &self,
         slots: &[Slot],
         window: Epoch,
         tried: &HashSet<SlotKey>,
-        exhausted: fn() -> ClientError,
-    ) -> Result<(SlotLease, Slot), ClientError> {
-        let state = &self.inner.slots;
-        let mut held = state.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut free: Vec<_> = slots
-            .iter()
-            .filter(|s| !held.contains(&s.key()))
-            .cloned()
-            .collect();
-        if free.is_empty() {
-            return Err(ClientError::NoFreeSlot);
+    ) -> Option<(SlotLease, Slot)> {
+        loop {
+            // Made before looking, so a slot freed right after is not missed.
+            let freed = self.inner.slots.held.freed.notified();
+            match self.free_slot(slots, window, tried) {
+                Free::Taken(lease, slot) => return Some((lease, *slot)),
+                Free::Soon => freed.await,
+                Free::None => return None,
+            }
         }
-        free.retain(|s| !tried.contains(&s.key()));
+    }
+
+    fn free_slot(&self, slots: &[Slot], window: Epoch, tried: &HashSet<SlotKey>) -> Free {
+        let state = &self.inner.slots;
+        let mut held = state
+            .held
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (taken, mut free): (Vec<_>, Vec<_>) = slots
+            .iter()
+            .filter(|s| !tried.contains(&s.key()))
+            .cloned()
+            .partition(|s| held.contains_key(&s.key()));
         // Fisher–Yates, then a stable sort that keeps the shuffle within groups.
         for i in (1..free.len()).rev() {
             let j = usize::try_from(OsRng.next_u64() % (i as u64 + 1)).unwrap_or(0);
@@ -165,12 +192,30 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
             let busy = state.busy.lock().unwrap_or_else(PoisonError::into_inner);
             free.sort_by_key(|s| busy.get(&s.key()) == Some(&window));
         }
-        let slot = free.into_iter().next().ok_or_else(exhausted)?;
-        held.insert(slot.key());
+        let Some(slot) = free.into_iter().next() else {
+            let soon = taken
+                .iter()
+                .any(|s| held.get(&s.key()).is_some_and(Closing::begun));
+            return if soon { Free::Soon } else { Free::None };
+        };
+        let closing = Closing::default();
+        held.insert(slot.key(), closing.clone());
         let lease = SlotLease {
             slot: slot.key(),
+            closing,
+            held_still: true,
             held: Arc::clone(&state.held),
         };
-        Ok((lease, slot))
+        Free::Taken(lease, Box::new(slot))
     }
+}
+
+/// What looking for a free slot came to.
+enum Free {
+    /// This one, now taken.
+    Taken(SlotLease, Box<Slot>),
+    /// None now; a session that holds one is ending.
+    Soon,
+    /// None.
+    None,
 }

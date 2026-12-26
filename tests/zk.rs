@@ -17,7 +17,7 @@ use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
 use ark_groth16::{Groth16, PreparedVerifyingKey, VerifyingKey, prepare_verifying_key};
 use serde_json::Value;
 use singula::Epoch;
-use singula::journal::{AnonRight, PublicKey};
+use singula::journal::{PublicKey, Right};
 use singula::zk::{Claim, FieldElement, Group, Identity, ProveError, Prover, Term};
 
 mod common;
@@ -101,7 +101,7 @@ fn deployed_key(v: &Value) -> PreparedVerifyingKey<Bn254> {
 /// itself, `[root, nullifier, message, scope, windowEnd]`.
 fn settles(
     key: &PreparedVerifyingKey<Bn254>,
-    right: &AnonRight,
+    right: &Right,
     message: &Value,
     scope: &Value,
     window_end: u64,
@@ -256,7 +256,7 @@ fn the_control_planes_vector_passes_the_deployed_key() {
         .collect::<Vec<_>>()
         .try_into()
         .expect("eight points");
-    let right = AnonRight::new(
+    let right = Right::new(
         Epoch(number(&star["window"])),
         singula::journal::Nullifier(bytes(&star["nullifier"])),
         bytes(&star["root"]),

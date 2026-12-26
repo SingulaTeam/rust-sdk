@@ -45,10 +45,9 @@ use alloy_primitives::U256;
 use alloy_sol_types::SolCall;
 
 pub use deployment::{Clock, Contracts, Deployment, Network};
-pub use direct::{BLOCK_GAP_DEFAULT, DirectSettlement, Registration, SubscriberLeaves};
+pub use direct::{DirectSettlement, Registration, SubscriberLeaves};
 #[cfg(feature = "http")]
 pub use http::HttpRpc;
-pub use journal::ACK_LAG_DEFAULT;
 pub use payments::{GasOp, Payment, fee_ceiling};
 pub use rpc::{Block, Header, Log, LogFilter, Rpc, RpcError};
 pub use stars::{ControlPlane, Role, Star};
@@ -346,7 +345,6 @@ mod tests {
         send(&chain.direct_settlement());
         send(&chain.window_end(&direct, Epoch(1)));
         send(&chain.proving_key_hash(&direct, Epoch(1)));
-        send(&chain.block_gap());
         send(&chain.subscriber_leaves(&direct, 0));
         send(&chain.registrations(&direct, TokenId(1)));
     }

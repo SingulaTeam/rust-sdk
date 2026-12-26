@@ -11,7 +11,7 @@ use singula::{Address, Epoch};
 
 fn prove(c: &mut Criterion) {
     let identity = Identity::from_signature("0xbench");
-    let params = JournalParams::new(421_614, Address([1; 20]), Address([2; 20]));
+    let params = JournalParams::new(421_614, Address([1; 20]));
     let term = Term {
         start: 0,
         end: 2_000,

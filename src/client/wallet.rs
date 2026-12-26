@@ -15,8 +15,7 @@ use k256::ecdsa::SigningKey;
 use serde_json::{Map, Value, json};
 
 use crate::eth;
-use crate::id::{Address, Epoch};
-use crate::journal::{JournalParams, PublicKey, SCHEME_P256};
+use crate::id::Address;
 
 sol! {
     /// `SubscriptionNFT`'s gasless mint intent.
@@ -69,18 +68,6 @@ sol! {
         uint256 deadline;
     }
 
-    /// `DirectSettlement`'s grant of an Orbit's slot to a device key, up
-    /// to a window. See
-    /// [`journal::wallet_key_digest`](crate::journal::wallet_key_digest).
-    struct WalletKey {
-        uint64 tokenId;
-        uint32 slot;
-        uint8 keyScheme;
-        bytes key;
-        bytes32 tagCommit;
-        uint64 notAfter;
-    }
-
     /// EIP-2612.
     struct Permit {
         address owner;
@@ -130,7 +117,6 @@ pub(crate) enum Message {
     AddSlots(AddSlots),
     Act(Act),
     Permit(Permit),
-    WalletKey(WalletKey),
 }
 
 impl TypedData {
@@ -148,7 +134,6 @@ impl TypedData {
             Message::AddSlots(m) => m.eip712_signing_hash(&self.domain),
             Message::Act(m) => m.eip712_signing_hash(&self.domain),
             Message::Permit(m) => m.eip712_signing_hash(&self.domain),
-            Message::WalletKey(m) => m.eip712_signing_hash(&self.domain),
         }
         .0
     }
@@ -218,17 +203,6 @@ impl TypedData {
                     uint(m.deadline),
                 ],
             ),
-            Message::WalletKey(m) => (
-                encode_type(m),
-                vec![
-                    Value::from(m.tokenId.to_string()),
-                    json!(m.slot),
-                    json!(m.keyScheme),
-                    Value::from(m.key.to_string()),
-                    Value::from(m.tagCommit.to_string()),
-                    Value::from(m.notAfter.to_string()),
-                ],
-            ),
         }
     }
 
@@ -277,55 +251,6 @@ impl TypedData {
             "message": message,
         })
     }
-}
-
-impl TypedData {
-    /// The grant of slot `slot` of Orbit `token` to the device key `key`,
-    /// with the slot's tag commitment `tag_commit`, up to window
-    /// `not_after`, as the Orbit's owner signs it for a
-    /// [`WalletRight`](crate::journal::WalletRight).
-    ///
-    /// # Security
-    ///
-    /// Whoever holds the key it names can open sessions on the slot until
-    /// `not_after`, and every one of them is settled on chain with the
-    /// Orbit's name. Ask for it only for a key this device generated and
-    /// keeps.
-    #[must_use]
-    pub fn wallet_grant(
-        params: JournalParams,
-        token: u64,
-        slot: u32,
-        key: &PublicKey,
-        tag_commit: &[u8; 32],
-        not_after: Epoch,
-    ) -> Self {
-        let mut point = Vec::with_capacity(64);
-        point.extend_from_slice(key.x());
-        point.extend_from_slice(key.y());
-        Self::new(
-            singula_domain(params),
-            Message::WalletKey(WalletKey {
-                tokenId: token,
-                slot,
-                keyScheme: SCHEME_P256,
-                key: point.into(),
-                tagCommit: (*tag_commit).into(),
-                notAfter: not_after.0,
-            }),
-        )
-    }
-}
-
-/// The domain of the protocol's own typed data: `SingulaProtocol`'s.
-fn singula_domain(params: JournalParams) -> Eip712Domain {
-    Eip712Domain::new(
-        Some("Singula".into()),
-        Some("1".into()),
-        Some(U256::from(params.chain_id)),
-        Some(AlloyAddress::from(params.protocol.0)),
-        None,
-    )
 }
 
 impl fmt::Debug for TypedData {
@@ -716,28 +641,5 @@ mod tests {
             sign_message_checked(&liar, PersonalMessage::Text("hello")).await,
             Err(WalletError::WrongSignature)
         ));
-    }
-
-    #[test]
-    fn a_wallet_grant_hashes_as_the_settlement_does() {
-        let protocol: Address = "0x000000000000000000000000000000000000C0DE"
-            .parse()
-            .expect("an address");
-        let params = JournalParams::new(421_614, Address([0; 20]), protocol);
-        let key = crate::journal::RightKey::from_secret_bytes(&[7; 32])
-            .expect("a scalar")
-            .public_key();
-        let data = TypedData::wallet_grant(params, 9, 1, &key, &[5; 32], Epoch(20));
-        assert_eq!(
-            data.signing_hash(),
-            crate::journal::wallet_key_digest(params, 9, 1, &key, &[5; 32], Epoch(20))
-        );
-        let json = data.to_json();
-        assert_eq!(json["primaryType"], "WalletKey");
-        assert_eq!(json["message"]["keyScheme"], 2);
-        assert_eq!(
-            json["message"]["tagCommit"],
-            format!("0x{}", "05".repeat(32))
-        );
     }
 }

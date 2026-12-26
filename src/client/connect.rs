@@ -65,27 +65,6 @@ impl<R, S> Clone for Singula<R, S> {
     }
 }
 
-/// How a session is admitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum Access {
-    /// By the day's right of one of the subscription's slots, proved
-    /// anonymously. The network learns that some paid slot connected today,
-    /// and nothing else.
-    #[default]
-    Anonymous,
-    /// By a right the Orbit's owner delegates, for the slots of its Orbits
-    /// that joined the set with no commitment. The wallet signs once per
-    /// slot for a key on this device; no proof is made.
-    ///
-    /// Not private: a wallet right names its Orbit and slot, and what is
-    /// settled on chain shows every node and Control Plane the Orbit used,
-    /// and for how long. Use it where that is acceptable — an
-    /// operator's own devices, a service account — and anonymous access
-    /// everywhere else.
-    Wallet,
-}
-
 /// Control Planes to open a session at, the fastest first.
 struct Candidates(JoinSet<Option<ControlPlaneClient>>);
 
@@ -109,8 +88,7 @@ impl Candidates {
 }
 
 /// One Control Plane tried by [`Singula::connect`].
-struct Attempt<'a, W> {
-    wallet: &'a W,
+struct Attempt<'a> {
     cp: &'a ControlPlaneClient,
     options: &'a ConnectOptions,
     window: Epoch,
@@ -122,7 +100,6 @@ struct Attempt<'a, W> {
 #[derive(Debug, Clone, Default)]
 #[must_use]
 pub struct ConnectOptions {
-    access: Access,
     control_plane: Option<StarId>,
     avoid: HashSet<StarId>,
     node: Option<StarId>,
@@ -130,18 +107,13 @@ pub struct ConnectOptions {
     cover: Option<String>,
     exit_leg: bool,
     timing: Timing,
+    pings_paused: bool,
 }
 
 impl ConnectOptions {
-    /// Anonymous access, at whichever Control Plane answers fastest.
+    /// A session at whichever Control Plane answers fastest.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// How the session is admitted.
-    pub fn access(mut self, access: Access) -> Self {
-        self.access = access;
-        self
     }
 
     /// Use this Control Plane rather than choosing one.
@@ -187,6 +159,15 @@ impl ConnectOptions {
     /// Ping on another schedule than the default.
     pub fn timing(mut self, timing: Timing) -> Self {
         self.timing = timing;
+        self
+    }
+
+    /// Send no ping until [`Connection::resume_pings`]: for an application
+    /// that brings the tunnel up first, so that every ping travels through
+    /// it. The network closes a session whose first ping does not come within
+    /// a minute of its opening.
+    pub fn pings_paused(mut self) -> Self {
+        self.pings_paused = true;
         self
     }
 
@@ -534,16 +515,17 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
     /// passes the request to the next.
     ///
     /// The right is proved against the subscriber tree with a term of the
-    /// slot's that covers the window, or, for a slot without an identity,
-    /// granted by the wallet once per slot and device.
+    /// slot's that covers the window. The network learns that some paid slot
+    /// connected today, and nothing else.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::NotRegistered`] if anonymous access is asked
-    /// for and none of the wallet's slots has a term that covers the window,
-    /// [`ClientError::NoWalletSlot`] if wallet access is asked for and none
-    /// of the wallet's Orbits has a slot without an identity that lasts the
-    /// window, [`ClientError::NotAdmitting`] if no Control Plane admits,
+    /// Returns [`ClientError::NotRegistered`] if none of the wallet's slots
+    /// has a term that covers the window, [`ClientError::NoFreeSlot`] if each
+    /// carries one of this client's sessions, [`ClientError::RightInUse`] if
+    /// other devices' sessions are on the rest,
+    /// [`ClientError::RateLimited`] if sessions opened on them too often,
+    /// [`ClientError::NotAdmitting`] if no Control Plane admits,
     /// [`ClientError::NodeAnswer`] if the node's answer does not check out,
     /// [`ClientError::ProvingKey`] if the window's proving key cannot be
     /// had, and any error of the steps along the way.
@@ -553,13 +535,7 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         options: ConnectOptions,
     ) -> Result<Connection, ClientError> {
         let (window, settlement) = self.today().await?;
-        let slots = self
-            .slots_for(wallet, options.access, &settlement, window)
-            .await?;
-        let exhausted: fn() -> ClientError = match options.access {
-            Access::Anonymous => || ClientError::NotRegistered,
-            Access::Wallet => || ClientError::NoWalletSlot,
-        };
+        let slots = self.usable_slots(wallet, &settlement, window).await?;
         let mut candidates = match options.control_plane {
             Some(star) => Candidates::one(self.control_plane(star).await?),
             None => self.probe(&options.avoid).await?,
@@ -567,14 +543,20 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         let mut not_admitting = false;
         while let Some(cp) = candidates.next().await {
             let attempt = Attempt {
-                wallet,
                 cp: &cp,
                 options: &options,
                 window,
                 settlement,
             };
-            match self.open_on_a_slot(&attempt, &slots, exhausted).await {
-                Ok(opened) => return Ok(pinger::start(self.clone(), opened, options.timing)),
+            match self.open_on_a_slot(&attempt, &slots).await {
+                Ok(opened) => {
+                    return Ok(pinger::start(
+                        self.clone(),
+                        opened,
+                        options.timing,
+                        options.pings_paused,
+                    ));
+                }
                 Err(ClientError::NotAdmitting) => not_admitting = true,
                 Err(e) => return Err(e),
             }
@@ -586,19 +568,16 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         })
     }
 
-    /// How many of `wallet`'s slots can carry a session with `access` now:
+    /// How many of `wallet`'s slots can carry a session now:
     /// how many sessions it can hold at once, this device's and others'.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::NotRegistered`] or [`ClientError::NoWalletSlot`]
-    /// as [`connect`](Self::connect) would, and any error reading the chain.
-    pub async fn slots<W: Wallet>(&self, wallet: &W, access: Access) -> Result<usize, ClientError> {
+    /// Returns [`ClientError::NotRegistered`] as [`connect`](Self::connect)
+    /// would, and any error reading the chain.
+    pub async fn slots<W: Wallet>(&self, wallet: &W) -> Result<usize, ClientError> {
         let (window, settlement) = self.today().await?;
-        Ok(self
-            .slots_for(wallet, access, &settlement, window)
-            .await?
-            .len())
+        Ok(self.usable_slots(wallet, &settlement, window).await?.len())
     }
 
     /// The window now, and the settlement that settles it.
@@ -609,55 +588,50 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
         Ok((window, self.settlement(window).await?))
     }
 
-    /// The slots of `wallet` that can carry a session with `access` on
-    /// `window`.
-    async fn slots_for<W: Wallet>(
-        &self,
-        wallet: &W,
-        access: Access,
-        settlement: &DirectSettlement,
-        window: Epoch,
-    ) -> Result<Vec<Slot>, ClientError> {
-        match access {
-            Access::Anonymous => self.anon_slots(wallet, settlement, window).await,
-            Access::Wallet => self.wallet_slots(wallet, settlement, window).await,
-        }
-    }
-
     /// Opens a session at `attempt`'s Control Plane on one of `slots`.
     /// Slots another device was found on today are tried last; a slot that
-    /// has no right for the day passes to the next.
-    async fn open_on_a_slot<W: Wallet>(
+    /// has no right for the day, or whose right is in use on another device
+    /// or opened sessions too often, passes to the next.
+    async fn open_on_a_slot(
         &self,
-        attempt: &Attempt<'_, W>,
+        attempt: &Attempt<'_>,
         slots: &[Slot],
-        exhausted: fn() -> ClientError,
     ) -> Result<OnRight, ClientError> {
         let mut tried = HashSet::new();
-        loop {
-            // Given back when dropped: by an error here, or a cancelled call.
-            let (lease, slot) = self.take_slot(slots, attempt.window, &tried, exhausted)?;
-            tried.insert(lease.slot());
+        let mut refused = ClientError::NoFreeSlot;
+        // The lease is given back when dropped: by an error here, or a
+        // cancelled call.
+        while let Some((lease, slot)) = self.take_slot(slots, attempt.window, &tried).await {
+            let key = lease.slot();
+            tried.insert(key);
             match self.open_on_slot(attempt, lease, slot).await {
                 Ok(opened) => return Ok(opened),
-                // Its term does not cover the window: another slot's may.
-                Err(ClientError::NotRegistered | ClientError::NoWalletSlot) => {}
+                Err(e @ ClientError::RightInUse) => {
+                    self.slot_busy(key, attempt.window);
+                    refused = e;
+                }
+                // Its term does not cover the window: another slot's may. A
+                // slot that could carry a session, only not now, says more.
+                Err(e @ (ClientError::NotRegistered | ClientError::RateLimited)) => {
+                    if !matches!(refused, ClientError::RightInUse | ClientError::RateLimited) {
+                        refused = e;
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
+        Err(refused)
     }
 
     /// Opens a session at `attempt`'s Control Plane on the right of `slot`,
     /// which `lease` holds. The session keeps the lease while it lives.
-    async fn open_on_slot<W: Wallet>(
+    async fn open_on_slot(
         &self,
-        attempt: &Attempt<'_, W>,
+        attempt: &Attempt<'_>,
         lease: SlotLease,
         slot: Slot,
     ) -> Result<OnRight, ClientError> {
         let params = self.inner.chain.journal_params()?;
-        self.wallet_grant(attempt.wallet, &slot, attempt.window)
-            .await?;
         let day = self.day(&attempt.settlement, &slot, attempt.window).await?;
         let request = SessionRequest::on_right(day.right.clone(), Arc::clone(&day.key), params);
         let session = attempt
@@ -665,7 +639,17 @@ impl<R: Rpc + 'static, S: Store + 'static> Singula<R, S> {
             .open(&self.inner.chain, attempt.options.shape(request))
             .await
             .map_err(not_opened)?;
-        let tunnel = TunnelSettings::decode(session.credentials())?;
+        let tunnel = match TunnelSettings::decode(session.credentials()) {
+            Ok(tunnel) => tunnel,
+            Err(e) => {
+                // The session is open, and no use to anyone.
+                attempt
+                    .cp
+                    .end_or_leave(params, &day.key, session.id())
+                    .await;
+                return Err(e);
+            }
+        };
         Ok(OnRight {
             session,
             tunnel,
